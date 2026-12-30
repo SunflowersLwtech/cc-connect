@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 )
 
 func init() { resendPause = 0 }
@@ -631,20 +632,21 @@ func TestAPIOutbox_WithoutHold(t *testing.T) {
 	}
 }
 
-// The notice goes through, a part keeps failing for another reason: the retry
-// delay must still grow, or the bot spends the quota on notices.
+// The notice goes through, a part keeps failing for a reason that is not
+// counted as Feishu's own: the retry delay must still grow, or the bot spends
+// the quota on notices.
 func TestAPIOutbox_FailingPartIsRetriedLessAndLess(t *testing.T) {
 	e := newQuotaEnv(t, nil)
 	e.srv.usedUp()
-	e.mustHold("STUCK")
+	e.mustHold("LIMITED")
 	e.mustHold("POISON")
 	e.newMonth()
 	e.srv.setRespond(func(c apiCall) (int, string) {
 		switch {
 		case strings.Contains(c.Body, "POISON"):
 			return 400, auditRefusal
-		case strings.Contains(c.Body, "STUCK"):
-			return 500, `{"code":1,"msg":"internal"}`
+		case strings.Contains(c.Body, "LIMITED"):
+			return 400, `{"code":230020,"msg":"rate limited"}`
 		}
 		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
 	})
@@ -739,5 +741,163 @@ func TestAPIOutbox_EvictsNoMoreRefusalsThanNeeded(t *testing.T) {
 	o.add(&heldMessage{ID: "new"}, 5, 1<<20)
 	if len(o.Rejected) != 4 || o.Rejected[0].ID != "1" || len(o.Entries) != 1 {
 		t.Errorf("%d refusals left, %d waiting", len(o.Rejected), len(o.Entries))
+	}
+}
+
+// stuckEnv holds texts and ends the outage; from then on the API answers every
+// request containing STUCK with status and code.
+func stuckEnv(t *testing.T, status, code int, texts ...string) *quotaEnv {
+	t.Helper()
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	for _, s := range texts {
+		e.mustHold(s)
+	}
+	e.newMonth()
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, "STUCK") {
+			return status, fmt.Sprintf(`{"code":%d,"msg":"x"}`, code)
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+	return e
+}
+
+// pass lets d go by in ticks of a minute.
+func (e *quotaEnv) pass(d time.Duration) {
+	for end := e.clock.Add(d); e.clock.Before(end); {
+		e.tick()
+		e.clock = e.clock.Add(time.Minute)
+	}
+}
+
+func queued(e *quotaEnv) (texts []string) {
+	for _, m := range e.u.outbox.Entries {
+		texts = append(texts, m.Text)
+	}
+	return texts
+}
+
+// A message that keeps meeting internal errors is named after an hour and set
+// aside after six; what is before it goes out at the first point, what is
+// behind it at the second. A restart in between changes nothing.
+func TestAPIOutbox_StuckMessage(t *testing.T) {
+	for _, c := range []struct{ status, code int }{{500, 1}, {200, 5000}, {400, 230049}} {
+		e := stuckEnv(t, c.status, c.code, "before", "STUCK", "behind-1", "behind-2")
+		e.pass(59 * time.Minute)
+		if got := arrived(e.srv.take(), "STUCK"); got != "" || len(e.takeAlerts()) != 0 {
+			t.Errorf("%v: before the hour: %q", c, got)
+		}
+		e.pass(5 * time.Minute)
+		if got := queued(e); !slices.Equal(got, []string{"STUCK", "behind-1", "behind-2"}) {
+			t.Errorf("%v: queued after an hour: %q", c, got)
+		}
+		where := fmt.Sprintf("oc_a, 03-15 12:00, code %d", c.code)
+		if a := e.takeAlerts(); len(a) != 1 || a[0][1] != "feishu: a held message keeps failing" || !strings.HasPrefix(a[0][2], "1 messages have failed for over an hour") || !strings.HasSuffix(a[0][2], where) {
+			t.Errorf("%v: alerts after an hour: %q", c, a)
+		}
+		if got := arrived(e.srv.take(), "STUCK"); strings.Count(got, "before") != 1 || strings.Contains(got, "behind") {
+			t.Errorf("%v: arrived after an hour: %q", c, got)
+		}
+		e.restart()
+		e.pass(4*time.Hour + 50*time.Minute)
+		if got := arrived(e.srv.take(), "STUCK"); got != "" || len(e.takeAlerts()) != 0 || e.waiting() != 3 {
+			t.Errorf("%v: between the two points: arrived %q, waiting %d", c, got, e.waiting())
+		}
+		e.pass(20 * time.Minute)
+		got := arrived(e.srv.take(), "STUCK")
+		for _, want := range []string{"behind-1", "behind-2", "1 messages could not be delivered: they failed for 6 hours"} {
+			if strings.Count(got, want) != 1 {
+				t.Errorf("%v: %q arrived %d times after six hours", c, want, strings.Count(got, want))
+			}
+		}
+		if a := e.takeAlerts(); len(a) != 1 || !strings.Contains(a[0][2], "failed for 6 hours") || !strings.HasSuffix(a[0][2], where) {
+			t.Errorf("%v: alerts after six hours: %q", c, a)
+		}
+		if r := e.u.outbox.Rejected; e.waiting() != 0 || len(r) != 1 || r[0].Text != "STUCK" || r[0].Code != c.code {
+			t.Errorf("%v: waiting %d, set aside %+v", c, e.waiting(), r)
+		}
+		bytes := e.u.outbox.bytes
+		if e.u.outbox.measure(); bytes != e.u.outbox.bytes {
+			t.Errorf("%v: size %d, measured %d", c, bytes, e.u.outbox.bytes)
+		}
+		e.pass(24 * time.Hour)
+		if n := len(e.srv.take()); n != 0 || len(e.takeAlerts()) != 0 {
+			t.Errorf("%v: %d calls afterwards", c, n)
+		}
+	}
+}
+
+// Feishu fails for everything: that is reported once, and nothing is set aside
+// however long it takes. Then all of it goes out.
+func TestAPIOutbox_NothingSetAsideWhileFeishuIsDown(t *testing.T) {
+	e := stuckEnv(t, 500, 1, "a", "b")
+	e.srv.setRespond(func(apiCall) (int, string) { return 500, `{"code":1,"msg":"x"}` })
+	e.pass(48 * time.Hour)
+	if a := e.takeAlerts(); len(a) != 1 || e.waiting() != 2 || len(e.u.outbox.Rejected) != 0 {
+		t.Errorf("alerts %q, waiting %d, set aside %d", a, e.waiting(), len(e.u.outbox.Rejected))
+	}
+	e.srv.take()
+	e.srv.setRespond(nil)
+	e.pass(7 * time.Hour)
+	if got := arrived(e.srv.take(), "no such text"); !strings.Contains(got, "**\\na") || !strings.Contains(got, "**\\nb") || e.waiting() != 0 {
+		t.Errorf("arrived %q, waiting %d", got, e.waiting())
+	}
+}
+
+// Feishu goes down again right after the notice: a message leaves the queue
+// only when the chat takes something at that very moment.
+func TestAPIOutbox_OnlyTheNoticeGoesOut(t *testing.T) {
+	e := stuckEnv(t, 500, 1, "a", "b")
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, "follow in parts") {
+			return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+		}
+		return 500, `{"code":1,"msg":"x"}`
+	})
+	e.pass(30 * time.Hour)
+	if e.waiting() != 2 || len(e.u.outbox.Rejected) != 0 {
+		t.Errorf("waiting %d, set aside %d", e.waiting(), len(e.u.outbox.Rejected))
+	}
+}
+
+// Rate limits, the gateway and a network error are not counted, and neither
+// alert nor move anything.
+func TestAPIOutbox_OtherErrorsAreNotStuck(t *testing.T) {
+	for _, c := range []struct{ status, code int }{{400, 230020}, {429, 1}, {400, 99991400}, {500, 99991400}, {500, 11232}, {0, 0}} {
+		e := stuckEnv(t, c.status, c.code, "STUCK", "behind")
+		if c.status == 0 {
+			retries := maxTransientRetries
+			maxTransientRetries = 0 // they wait in real time
+			t.Cleanup(func() { maxTransientRetries = retries })
+			e.srv.CloseClientConnections()
+			_ = e.srv.Listener.Close()
+		}
+		e.pass(8 * time.Hour)
+		if a := e.takeAlerts(); len(a) != 0 || e.waiting() != 2 {
+			t.Errorf("%v: alerts %q, waiting %d", c, a, e.waiting())
+		}
+	}
+}
+
+// Time without quota is not time spent failing.
+func TestAPIOutbox_OutageStopsTheStuckClock(t *testing.T) {
+	e := stuckEnv(t, 500, 1, "STUCK", "behind")
+	e.pass(20 * time.Minute)
+	e.srv.usedUp()
+	e.pass(20 * time.Minute)
+	e.takeAlerts()
+	e.clock = time.Date(2026, 5, 1, 0, 1, 0, 0, apiQuotaZone)
+	e.srv.setRespond(func(c apiCall) (int, string) { return 500, `{"code":1,"msg":"x"}` })
+	e.pass(30 * time.Minute)
+	if a := e.takeAlerts(); len(a) != 0 || e.waiting() != 2 {
+		t.Errorf("alerts %q, waiting %d", a, e.waiting())
+	}
+}
+
+func TestTemporaryCode_ServerTimeout(t *testing.T) {
+	err := fmt.Errorf("feishu: reply api call: %w", &larkcore.ServerTimeoutError{})
+	if code, ok := temporaryCode(err); !ok || code != 504 {
+		t.Errorf("%d, %v", code, ok)
 	}
 }

@@ -1149,6 +1149,9 @@ app_secret = "your-feishu-app-secret"
 #                                   # 用到八成提醒一次；丢了消息会提醒丢了几条
 #                                   # A message Feishu refuses for its content is set aside in the same file ("rejected", 30 days) and reported.
 #                                   # 因内容被飞书拒收的消息单独留在同一文件的 rejected 里（30 天），并会提醒
+#                                   # A message that keeps meeting Feishu's internal errors is reported after 1 hour and set
+#                                   # aside the same way after 6 hours, so that the ones behind it go out.
+#                                   # 一直报飞书内部错误的消息满 1 小时提醒，满 6 小时同样移到 rejected，让后面的先发
 # tenant = "second-org"             # Only when projects here use apps of different organizations: a separate count for each
 #                                   # 仅当项目分属不同组织时填写，各自单独计数
 

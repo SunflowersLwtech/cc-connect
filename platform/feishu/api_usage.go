@@ -710,7 +710,7 @@ func (u *apiUsage) tick(ctx context.Context) {
 // sendAlerts announces a threshold passed this month (the highest one, once),
 // an outage (when it starts, and again when more messages are waiting), an
 // outbox that is nearly full or has dropped messages, and held messages that
-// Feishu refused to take. An
+// Feishu refused to take or that keep failing. An
 // alert counts as sent only when the command succeeded; otherwise it is tried
 // again later. Alerts carry numbers, times and chat IDs, never message content.
 func (u *apiUsage) sendAlerts(ctx context.Context) {
@@ -776,15 +776,10 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			outbox: true,
 		})
 	}
-	var refused []*heldMessage
-	for _, m := range u.outbox.Rejected {
-		if !m.Reported {
-			refused = append(refused, m)
-		}
-	}
-	if len(refused) > 0 {
-		lines := []string{i18n().Tf(core.MsgAPIUsageRejectedBody, len(refused))}
-		for i, m := range refused {
+	// list names messages by chat, time and error code.
+	list := func(head core.MsgKey, messages []*heldMessage) string {
+		lines := []string{i18n().Tf(head, len(messages))}
+		for i, m := range messages {
 			if i == refusedListed {
 				lines = append(lines, "…")
 				break
@@ -792,14 +787,41 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			chat := cmp.Or(m.Target.ChatID, m.Target.SessionKey, m.Target.ReplyTo)
 			lines = append(lines, fmt.Sprintf("%s, %s, code %d", chat, m.At.In(apiQuotaZone).Format("01-02 15:04"), m.Code))
 		}
+		return strings.Join(lines, "\n")
+	}
+	var stuck, refused, aside []*heldMessage
+	for _, m := range u.outbox.Entries {
+		if m.Stuck && !m.StuckTold {
+			stuck = append(stuck, m)
+		}
+	}
+	for _, m := range u.outbox.Rejected {
+		switch {
+		case m.Reported:
+		case m.FailingSince.IsZero():
+			refused = append(refused, m)
+		default:
+			aside = append(aside, m)
+		}
+	}
+	for _, a := range []struct {
+		messages    []*heldMessage
+		title, head core.MsgKey
+		told        func(*heldMessage)
+	}{
+		{stuck, core.MsgAPIUsageStuckTitle, core.MsgAPIUsageStuckBody, func(m *heldMessage) { m.StuckTold = true }},
+		{refused, core.MsgAPIUsageRejectedTitle, core.MsgAPIUsageRejectedBody, func(m *heldMessage) { m.Reported = true }},
+		{aside, core.MsgAPIUsageStuckTitle, core.MsgAPIUsageStuckAsideBody, func(m *heldMessage) { m.Reported = true }},
+	} {
+		if len(a.messages) == 0 {
+			continue
+		}
 		due = append(due, alert{
-			title: i18n().Tf(core.MsgAPIUsageRejectedTitle, u.cfg.name),
-			body:  strings.Join(lines, "\n"),
+			title: i18n().Tf(a.title, u.cfg.name),
+			body:  list(a.head, a.messages),
 			sent: func() {
-				for _, m := range refused {
-					u.outbox.bytes -= m.size
-					m.Reported = true
-					u.outbox.bytes += m.measure()
+				for _, m := range a.messages {
+					u.outbox.change(m, func() { a.told(m) })
 				}
 			},
 			outbox: true,
