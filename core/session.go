@@ -65,6 +65,11 @@ type Session struct {
 	// taken by a timer run to report it (see noteUsageLimit).
 	usageLimitMu sync.Mutex
 	usageLimit   *UsageLimit
+
+	// deliveryErr is the last failure to send a part of an answer on this
+	// session, taken by a cron or timer run (see noteDelivery).
+	deliveryMu  sync.Mutex
+	deliveryErr error
 }
 
 // TryLock acquires the busy lock for a new turn. It returns a generation

@@ -459,6 +459,8 @@ type Engine struct {
 	// usageLimitReply replaces the agent's refusal text when a turn is
 	// refused for a usage limit (empty: send the agent's text).
 	usageLimitReply string
+	// failUndeliveredJobs: see SetFailUndeliveredJobs.
+	failUndeliveredJobs bool
 	// usageLimitNotified is set once usageLimitReply has gone out for the
 	// current limit episode; usageLimitNotifiedUntil is the reset time that
 	// reply announced (zero: until a turn gets an answer).
@@ -1777,6 +1779,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 			iKey = workspaceDir + ":" + iKey
 		}
 		prevHistLen := session.HistoryLen()
+		_ = session.takeDeliveryError() // of an earlier turn
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
 		// Empty-response detection via session history delta: processInteractiveMessageWith
@@ -1787,7 +1790,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		if !job.Mute && session.HistoryLen() < prevHistLen+2 {
 			return fmt.Errorf("cron job %q produced an empty response", job.ID)
 		}
-		return nil
+		return e.undeliveredJobErr(session.takeDeliveryError())
 	}
 
 	session := sessions.GetOrCreateActive(sessionKey)
@@ -1801,12 +1804,13 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	prevHistLen := session.HistoryLen()
+	_ = session.takeDeliveryError() // of an earlier turn
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, lockGen)
 	// Same empty-response detection as the useNewSession path above.
 	if !job.Mute && session.HistoryLen() < prevHistLen+2 {
 		return fmt.Errorf("cron job %q produced an empty response", job.ID)
 	}
-	return nil
+	return e.undeliveredJobErr(session.takeDeliveryError())
 }
 
 // ExecuteTimerJob fires a one-shot timer job: resolves the platform, sends a
@@ -1980,9 +1984,10 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 			iKey = workspaceDir + ":" + iKey
 		}
 		session.takeUsageLimit()
+		_ = session.takeDeliveryError() // of an earlier turn
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
-		return timerUsageLimitErr(session)
+		return e.timerRunErr(session)
 	}
 
 	session := sessions.GetOrCreateActive(sessionKey)
@@ -1996,8 +2001,19 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	session.takeUsageLimit()
+	_ = session.takeDeliveryError() // of an earlier turn
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, lockGen)
-	return timerUsageLimitErr(session)
+	return e.timerRunErr(session)
+}
+
+// timerRunErr is the error of a timer run whose turn has ended: a usage-limit
+// refusal, or an answer that could not be sent.
+func (e *Engine) timerRunErr(session *Session) error {
+	undelivered := session.takeDeliveryError()
+	if err := timerUsageLimitErr(session); err != nil {
+		return err
+	}
+	return e.undeliveredJobErr(undelivered)
 }
 
 // timerUsageLimitErr turns a refusal recorded during a timer run into the
@@ -2174,11 +2190,7 @@ func (e *Engine) executeTimerShell(p Platform, replyCtx any, job *TimerJob) erro
 		if output != "" {
 			msg = fmt.Sprintf("⏰ ⚠️ timeout: `%s`\n\n%s", cmdLabel, truncateStr(output, 3000))
 		}
-		if useUpdate {
-			_ = updaterFor(p).UpdateMessage(e.ctx, previewHandle, msg)
-		} else {
-			e.send(p, replyCtx, msg)
-		}
+		_ = e.sendShellJobResult(p, replyCtx, previewHandle, msg)
 		return fmt.Errorf("shell command timed out")
 	}
 }
@@ -2353,11 +2365,7 @@ func (e *Engine) executeCronShell(p Platform, replyCtx any, job *CronJob) error 
 		if output != "" {
 			msg = fmt.Sprintf("⏰ ⚠️ timeout: `%s`\n\n%s", cmdLabel, truncateStr(output, 3000))
 		}
-		if useUpdate {
-			_ = updaterFor(p).UpdateMessage(e.ctx, previewHandle, msg)
-		} else {
-			e.send(p, replyCtx, msg)
-		}
+		_ = e.sendShellJobResult(p, replyCtx, previewHandle, msg)
 		return fmt.Errorf("shell command timed out")
 	}
 }
@@ -2385,23 +2393,18 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 		}
 	}
 
+	var progressHandle any
 	if len(opts) >= 2 {
 		if useUpdate, ok := opts[0].(bool); ok && useUpdate {
-			if handle := opts[1]; handle != nil {
-				_ = updaterFor(p).UpdateMessage(e.ctx, handle, finalMsg)
-				if !exitOK {
-					return fmt.Errorf("shell: exit code %d", cmd.ProcessState.ExitCode())
-				}
-				return nil
-			}
+			progressHandle = opts[1]
 		}
 	}
 
-	e.send(p, replyCtx, finalMsg)
+	sendErr := e.sendShellJobResult(p, replyCtx, progressHandle, finalMsg)
 	if !exitOK {
 		return fmt.Errorf("shell: exit code %d", cmd.ProcessState.ExitCode())
 	}
-	return nil
+	return e.undeliveredJobErr(sendErr)
 }
 
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
@@ -5601,9 +5604,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
 		e.sendForWorkspace(p, replyCtx, content, workspaceDir)
 	}
+	// sendWorkspaceWithError sends a part of the answer. A failure is recorded
+	// on the session for the cron or timer run the turn may belong to.
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
-		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+		return session.noteDelivery(e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir))
 	}
+	noteDelivery := func(err error) { _ = session.noteDelivery(err) }
 
 	// Streaming card: aggregate entire turn into a single updatable card.
 	var streamCard StreamingCard
@@ -5870,7 +5876,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
 							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
+								_ = sendWorkspaceWithError(p, replyCtx, chunk)
 							}
 						}
 					}
@@ -5893,7 +5899,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
 							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
+								_ = sendWorkspaceWithError(p, replyCtx, chunk)
 							}
 						}
 					}
@@ -5957,7 +5963,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
 							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
+								_ = sendWorkspaceWithError(p, replyCtx, chunk)
 							}
 						}
 					}
@@ -6001,7 +6007,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						segment := strings.Join(textParts[segmentStart:], "")
 						if segment != "" {
 							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
+								_ = sendWorkspaceWithError(p, replyCtx, chunk)
 							}
 						}
 					}
@@ -6253,7 +6259,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					segment := strings.Join(textParts[segmentStart:], "")
 					if segment != "" {
 						for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-							sendWorkspace(p, replyCtx, chunk)
+							_ = sendWorkspaceWithError(p, replyCtx, chunk)
 						}
 					}
 				}
@@ -6702,14 +6708,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
 							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
-							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+							if err := session.noteDelivery(p.Send(e.ctx, replyCtx, finalCard)); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
 								return
 							}
 						}
 					}
 				} else {
-					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+					if err := session.noteDelivery(p.Send(e.ctx, replyCtx, finalCard)); err != nil {
 						slog.Error("failed to send rich card reply", "error", err)
 						return
 					}
@@ -6717,7 +6723,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				for _, overflow := range parts[1:] {
 					overflowBody := resolveRichCardMarkdown(overflow, true)
 					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
-					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
+					if err := session.noteDelivery(p.Send(e.ctx, replyCtx, overflowCard)); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
 						return
 					}
@@ -6730,7 +6736,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if segmentStart < len(textParts) {
 					unsent := strings.Join(textParts[segmentStart:], "")
 					if unsent != "" {
-						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError, noteDelivery) {
 							return
 						}
 					}
@@ -6739,7 +6745,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				sp.discard()
 				metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
 				if metaOnly != "" || statusFooter != "" {
-					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError, noteDelivery) {
 						return
 					}
 				}
@@ -6748,7 +6754,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError, noteDelivery) {
 					return
 				}
 			}
@@ -7006,7 +7012,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						break
 					}
 				}
-				e.send(p, replyCtx, userMsg)
+				noteDelivery(e.sendWithError(p, replyCtx, userMsg))
 			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
@@ -8605,13 +8611,22 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 // appendReplyFooter. Returns true on success, false if any send failed (in
 // which case caller should bail). sendFn is the workspace-aware send closure
 // (so the helper picks up workspace transforms like path remapping).
-func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) bool {
+//
+// A chunk the platform holds for later (ErrMessageHeld) is done: it is not
+// sent again through the fallback, and the next chunk follows. sendFn reports
+// such chunks itself; the ones from SendWithStatusFooter go to onHeld.
+func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error, onHeld ...func(error)) bool {
 	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
 	for i, chunk := range chunks {
 		isLast := i == len(chunks)-1
 		if isLast && statusFooter != "" {
 			if sfs, ok := p.(StatusFooterSender); ok {
 				if err := sfs.SendWithStatusFooter(ctx, replyCtx, chunk, statusFooter); err == nil {
+					continue
+				} else if errors.Is(err, ErrMessageHeld) {
+					for _, fn := range onHeld {
+						fn(err)
+					}
 					continue
 				} else {
 					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
@@ -11965,6 +11980,7 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		}
 	}
 
+	var parts multiPartSend
 	if message != "" {
 		if err := e.waitOutgoing(p); err != nil {
 			return err
@@ -11972,16 +11988,16 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		// Use AtMentionSender when @users specified and platform supports it
 		if len(opts.AtUsers) > 0 || opts.AtAll {
 			if atSender, ok := p.(AtMentionSender); ok {
-				if err := atSender.ReplyWithAt(e.ctx, replyCtx, message, opts.AtUsers, opts.AtAll); err != nil {
+				if err := parts.check(atSender.ReplyWithAt(e.ctx, replyCtx, message, opts.AtUsers, opts.AtAll)); err != nil {
 					return err
 				}
 			} else {
-				if err := p.Send(e.ctx, replyCtx, message); err != nil {
+				if err := parts.check(p.Send(e.ctx, replyCtx, message)); err != nil {
 					return err
 				}
 			}
 		} else {
-			if err := p.Send(e.ctx, replyCtx, message); err != nil {
+			if err := parts.check(p.Send(e.ctx, replyCtx, message)); err != nil {
 				return err
 			}
 		}
@@ -11995,7 +12011,7 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		if err := e.waitOutgoing(p); err != nil {
 			return err
 		}
-		if err := imageSender.SendImage(e.ctx, replyCtx, img); err != nil {
+		if err := parts.check(imageSender.SendImage(e.ctx, replyCtx, img)); err != nil {
 			return err
 		}
 	}
@@ -12003,11 +12019,11 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		if err := e.waitOutgoing(p); err != nil {
 			return err
 		}
-		if err := fileSender.SendFile(e.ctx, replyCtx, file); err != nil {
+		if err := parts.check(fileSender.SendFile(e.ctx, replyCtx, file)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return parts.held
 }
 
 type sendTarget struct {
@@ -12062,20 +12078,21 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		}
 	}
 
+	var parts multiPartSend
 	if message != "" {
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
 		if len(atUsers) > 0 || atAll {
 			if atSender, ok := target.platform.(AtMentionSender); ok {
-				if err := atSender.ReplyWithAt(e.ctx, target.replyCtx, message, atUsers, atAll); err != nil {
+				if err := parts.check(atSender.ReplyWithAt(e.ctx, target.replyCtx, message, atUsers, atAll)); err != nil {
 					return err
 				}
-			} else if err := target.platform.Send(e.ctx, target.replyCtx, message); err != nil {
+			} else if err := parts.check(target.platform.Send(e.ctx, target.replyCtx, message)); err != nil {
 				return err
 			}
 		} else {
-			if err := target.platform.Send(e.ctx, target.replyCtx, message); err != nil {
+			if err := parts.check(target.platform.Send(e.ctx, target.replyCtx, message)); err != nil {
 				return err
 			}
 		}
@@ -12089,7 +12106,7 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
-		if err := imageSender.SendImage(e.ctx, target.replyCtx, img); err != nil {
+		if err := parts.check(imageSender.SendImage(e.ctx, target.replyCtx, img)); err != nil {
 			return err
 		}
 	}
@@ -12097,11 +12114,11 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
-		if err := fileSender.SendFile(e.ctx, target.replyCtx, file); err != nil {
+		if err := parts.check(fileSender.SendFile(e.ctx, target.replyCtx, file)); err != nil {
 			return err
 		}
 	}
-	return nil
+	return parts.held
 }
 
 func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTarget, error) {

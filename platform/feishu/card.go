@@ -29,9 +29,9 @@ func (p *interactivePlatform) ReplyCard(ctx context.Context, rctx any, card *cor
 		if rc.chatID == "" {
 			return fmt.Errorf("%s: chatID is empty, cannot send card", p.tag())
 		}
-		return p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+		return p.holdCardOnQuota(rc, card, p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card"))
 	}
-	return p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+	return p.holdCardOnQuota(rc, card, p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
 }
 
 // SendCard sends a structured card as a new message to the chat.
@@ -49,7 +49,7 @@ func (p *interactivePlatform) SendCard(ctx context.Context, rctx any, card *core
 	}
 
 	cardJSON := renderCard(card, rc.sessionKey)
-	return p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+	return p.holdCardOnQuota(rc, card, p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card"))
 }
 
 // SendCardMessage is SendCard that also returns the ID of the message the
@@ -66,9 +66,11 @@ func (p *interactivePlatform) SendCardMessage(ctx context.Context, rctx any, car
 	}
 	cardJSON := renderCard(card, rc.sessionKey)
 	if !p.noReplyToTrigger && p.shouldReplyInThread(rc) && p.shouldUseThreadOrReplyAPI(rc) {
-		return p.replyMessageID(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		id, err := p.replyMessageID(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		return id, p.holdCardOnQuota(rc, card, err)
 	}
-	return p.createMessageID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+	id, err := p.createMessageID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+	return id, p.holdCardOnQuota(rc, card, err)
 }
 
 // PatchCardMessage replaces the card in message messageID with card

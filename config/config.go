@@ -146,6 +146,9 @@ type Config struct {
 type CronConfig struct {
 	Silent      *bool  `toml:"silent"`       // suppress cron start notification; default false
 	SessionMode string `toml:"session_mode"` // default session mode: "" or "reuse" (default) or "new_per_run"
+	// FailUndelivered records a cron or timer run whose result could not be
+	// sent as failed instead of completed; default false.
+	FailUndelivered *bool `toml:"fail_undelivered"`
 }
 
 // QueueConfig controls the per-session message queue.
