@@ -901,3 +901,105 @@ func TestTemporaryCode_ServerTimeout(t *testing.T) {
 		t.Errorf("%d, %v", code, ok)
 	}
 }
+
+const refusedByChat = `{"code":230002,"msg":"bot not in chat"}`
+
+// A chat that takes nothing is reported after an hour and then once a day; its
+// messages stay and go out when it takes them again. Those of another chat,
+// which is only rate limited, are not counted in, and a restart changes
+// nothing.
+func TestAPIOutbox_RefusingChat(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("one")
+	e.mustHold("two")
+	other := replyContext{messageID: "om_b", chatID: "oc_b", sessionKey: "feishu:oc_b:ou_u"}
+	if err := e.p.Send(context.Background(), other, "for b"); !errors.Is(err, core.ErrMessageHeld) {
+		t.Fatal(err)
+	}
+	e.newMonth()
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, "oc_a") {
+			return 400, refusedByChat
+		}
+		return 400, `{"code":230020,"msg":"rate limited"}`
+	})
+	e.pass(40 * time.Minute)
+	e.restart()
+	e.pass(19 * time.Minute)
+	if a := e.takeAlerts(); len(a) != 0 || e.waiting() != 3 {
+		t.Fatalf("before the hour: alerts %q, waiting %d", a, e.waiting())
+	}
+	e.pass(5 * time.Minute)
+	a := e.takeAlerts()
+	if len(a) != 1 || a[0][1] != "feishu: a chat takes no messages" || !strings.HasPrefix(a[0][2], "1 chats have refused every message") || !strings.HasSuffix(a[0][2], "\noc_a, 04-01 00:01, code 230002, 2 messages waiting.") {
+		t.Fatalf("after an hour: %q", a)
+	}
+	e.restart()
+	e.pass(22 * time.Hour)
+	if a := e.takeAlerts(); len(a) != 0 {
+		t.Errorf("again within a day: %q", a)
+	}
+	e.pass(3 * 24 * time.Hour)
+	if a := e.takeAlerts(); len(a) != 3 || e.waiting() != 3 || len(e.u.outbox.Rejected) != 0 {
+		t.Errorf("three more days: %d alerts, waiting %d, set aside %d", len(a), e.waiting(), len(e.u.outbox.Rejected))
+	}
+	e.srv.take()
+	e.srv.setRespond(nil)
+	e.pass(7 * time.Hour)
+	if got := arrived(e.srv.take(), "no such text"); strings.Count(got, "one") != 1 || strings.Count(got, "two") != 1 || e.waiting() != 0 {
+		t.Errorf("arrived %q, waiting %d", got, e.waiting())
+	}
+}
+
+// The chat takes something in between: the hour starts again. It refuses for
+// an hour again on the same day: no second alert.
+func TestAPIOutbox_RefusingChatRecovers(t *testing.T) {
+	e := stuckEnv(t, 0, 0, "one")
+	refuse := func() { e.srv.setRespond(func(apiCall) (int, string) { return 400, refusedByChat }) }
+	hold := func(s string) {
+		e.u.hold(heldTarget{AppID: "cli_quota", ChatID: "oc_a"}, s)
+	}
+	refuse()
+	e.pass(40 * time.Minute)
+	e.srv.setRespond(nil)
+	e.pass(time.Hour)
+	if e.waiting() != 0 {
+		t.Fatalf("waiting %d", e.waiting())
+	}
+	refuse()
+	hold("two")
+	e.pass(50 * time.Minute)
+	if a := e.takeAlerts(); len(a) != 0 {
+		t.Fatalf("the time before the delivery was counted: %q", a)
+	}
+	e.pass(20 * time.Minute)
+	if a := e.takeAlerts(); len(a) != 1 {
+		t.Fatalf("second refusal: %q", a)
+	}
+	e.srv.setRespond(nil)
+	e.pass(7 * time.Hour)
+	refuse()
+	hold("three")
+	e.pass(3 * time.Hour)
+	if a := e.takeAlerts(); len(a) != 0 || e.waiting() != 1 {
+		t.Errorf("same day: %q, waiting %d", a, e.waiting())
+	}
+	e.srv.setRespond(nil)
+	e.pass(30 * time.Hour)
+	hold("four")
+	e.pass(time.Hour)
+	if e.waiting() != 0 || len(e.u.outbox.Refusing) != 0 {
+		t.Errorf("waiting %d, still remembered: %d", e.waiting(), len(e.u.outbox.Refusing))
+	}
+}
+
+// A rate limit says nothing about the chat.
+func TestAPIOutbox_RateLimitIsNoRefusal(t *testing.T) {
+	e := stuckEnv(t, 0, 0, "one")
+	e.srv.setRespond(func(apiCall) (int, string) { return 400, `{"code":230020,"msg":"rate limited"}` })
+	e.pass(5 * time.Hour)
+	if a := e.takeAlerts(); len(a) != 0 || len(e.u.outbox.Refusing) != 0 {
+		t.Errorf("alerts %q, refusing %d", a, len(e.u.outbox.Refusing))
+	}
+}

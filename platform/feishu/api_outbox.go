@@ -64,6 +64,11 @@ const (
 	// is set aside.
 	stuckAlertAfter = time.Hour
 	stuckAsideAfter = 6 * time.Hour
+
+	// A chat that refuses everything is reported after refusingAlertAfter, and
+	// not more than once per refusingAlertInterval.
+	refusingAlertAfter    = time.Hour
+	refusingAlertInterval = 24 * time.Hour
 )
 
 // resendPause keeps the parts of a refused message below the rate limit of a
@@ -116,12 +121,27 @@ type droppedMessages struct {
 	Count  int        `json:"count"`
 }
 
+// refusingChat is a chat that refuses even the notice before a split, for
+// example because the bot was removed from it. Its messages stay queued.
+type refusingChat struct {
+	Target heldTarget `json:"target"`
+	Code   int        `json:"code"`
+	// Since and Last are the first and the latest refusal with nothing
+	// delivered in between; both are zero once the chat takes messages again.
+	Since time.Time `json:"since,omitzero"`
+	Last  time.Time `json:"last,omitzero"`
+	// AlertedAt outlives the refusals, to limit the alerts of a chat.
+	AlertedAt time.Time `json:"alerted_at,omitzero"`
+}
+
 // apiOutbox is the content of the outbox file, oldest message first.
 type apiOutbox struct {
 	Entries []*heldMessage              `json:"entries"`
 	Dropped map[string]*droppedMessages `json:"dropped,omitempty"` // by target key
 	// Rejected are messages Feishu refused to take.
 	Rejected []*heldMessage `json:"rejected,omitempty"`
+	// Refusing are the chats that take nothing at all, by target key.
+	Refusing map[string]*refusingChat `json:"refusing,omitempty"`
 
 	// FullAlerted is set after the "nearly full" alert, until there is room
 	// again. DropsUnreported counts dropped messages since DropAlertAt.
@@ -408,6 +428,7 @@ func (u *apiUsage) batchSent(key string, b *heldBatch) {
 	}
 	u.outbox.Entries = kept
 	u.dropsTold(key, b.dropped)
+	u.chatAccepts(key)
 	u.flushed(key)
 	u.mu.Unlock()
 	u.saveOutbox()
@@ -465,6 +486,32 @@ func (u *apiUsage) noteFailure(entries []*heldMessage, err error) {
 	}
 	u.mu.Unlock()
 	u.saveOutbox()
+}
+
+// chatRefuses records that the chat of key took nothing. u.mu must be held.
+func (u *apiUsage) chatRefuses(key string, target heldTarget, code int) {
+	c := u.outbox.Refusing[key]
+	if c == nil {
+		if u.outbox.Refusing == nil {
+			u.outbox.Refusing = map[string]*refusingChat{}
+		}
+		c = &refusingChat{Target: target}
+		u.outbox.Refusing[key] = c
+	}
+	c.Code, c.Last = code, u.now()
+	if c.Since.IsZero() {
+		c.Since = c.Last
+	}
+}
+
+// chatAccepts records that the chat of key took a message. u.mu must be held.
+func (u *apiUsage) chatAccepts(key string) {
+	if c := u.outbox.Refusing[key]; c != nil {
+		c.Since, c.Last = time.Time{}, time.Time{}
+		if u.now().Sub(c.AlertedAt) >= refusingAlertInterval {
+			delete(u.outbox.Refusing, key)
+		}
+	}
 }
 
 // failingFor is how long m has met temporary errors only.
@@ -670,11 +717,18 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 				}
 				if err != nil {
 					u.mu.Lock()
+					refusal, refused := rejectionCode(err)
+					if refused { // of the notice: a refusal of a message does not end up here
+						u.chatRefuses(key, b.target, refusal)
+					}
 					delay := min(max(2*u.flushDelay[key], flushRetryInitial), flushRetryMax)
 					u.flushDelay[key] = delay
-					delay = u.untilStuckMark(key, delay)
+					delay = u.untilNextMark(key, delay)
 					u.flushRetry[key] = u.now().Add(delay)
 					u.mu.Unlock()
+					if refused {
+						u.saveOutbox()
+					}
 					slog.Error(p.tag()+": resending held messages failed; keeping them", "messages", len(b.entries), "retry_in", delay, "error", err)
 					break
 				}
@@ -691,9 +745,15 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 	}
 }
 
-// untilStuckMark shortens a retry delay so that the first waiting message is
-// tried when it reaches stuckAlertAfter and stuckAsideAfter. u.mu must be held.
-func (u *apiUsage) untilStuckMark(key string, delay time.Duration) time.Duration {
+// untilNextMark shortens a retry delay so that the first waiting message is
+// tried when it reaches stuckAlertAfter and stuckAsideAfter, and a refusing
+// chat when it reaches refusingAlertAfter. u.mu must be held.
+func (u *apiUsage) untilNextMark(key string, delay time.Duration) time.Duration {
+	if c := u.outbox.Refusing[key]; c != nil && !c.Since.IsZero() {
+		if left := c.Since.Add(refusingAlertAfter).Sub(u.now()); left > 0 {
+			delay = min(delay, left)
+		}
+	}
 	for _, m := range u.outbox.Entries {
 		if m.Target.key() != key {
 			continue
@@ -736,6 +796,7 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 	// failing would bring the notice again every flushRetryInitial.
 	u.mu.Lock()
 	u.dropsTold(key, b.dropped)
+	u.chatAccepts(key)
 	u.mu.Unlock()
 	u.saveOutbox()
 

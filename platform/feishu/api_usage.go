@@ -710,7 +710,7 @@ func (u *apiUsage) tick(ctx context.Context) {
 // sendAlerts announces a threshold passed this month (the highest one, once),
 // an outage (when it starts, and again when more messages are waiting), an
 // outbox that is nearly full or has dropped messages, and held messages that
-// Feishu refused to take or that keep failing. An
+// Feishu refused to take or that keep failing, and chats that take nothing. An
 // alert counts as sent only when the command succeeded; otherwise it is tried
 // again later. Alerts carry numbers, times and chat IDs, never message content.
 func (u *apiUsage) sendAlerts(ctx context.Context) {
@@ -822,6 +822,40 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			sent: func() {
 				for _, m := range a.messages {
 					u.outbox.change(m, func() { a.told(m) })
+				}
+			},
+			outbox: true,
+		})
+	}
+	var refusing []*refusingChat
+	for _, c := range u.outbox.Refusing {
+		if !c.Since.IsZero() && c.Last.Sub(c.Since) >= refusingAlertAfter && c.Last.After(c.AlertedAt) && now.Sub(c.AlertedAt) >= refusingAlertInterval {
+			refusing = append(refusing, c)
+		}
+	}
+	if len(refusing) > 0 {
+		slices.SortFunc(refusing, func(a, b *refusingChat) int { return a.Since.Compare(b.Since) })
+		lines := []string{i18n().Tf(core.MsgAPIUsageRefusingBody, len(refusing))}
+		for i, c := range refusing {
+			if i == refusedListed {
+				lines = append(lines, "…")
+				break
+			}
+			n := 0
+			for _, m := range u.outbox.Entries {
+				if m.Target.key() == c.Target.key() {
+					n++
+				}
+			}
+			chat := cmp.Or(c.Target.ChatID, c.Target.SessionKey, c.Target.ReplyTo)
+			lines = append(lines, fmt.Sprintf("%s, %s, code %d, %s", chat, c.Since.In(apiQuotaZone).Format("01-02 15:04"), c.Code, i18n().Tf(core.MsgAPIUsageUsedUpBody, n)))
+		}
+		due = append(due, alert{
+			title: i18n().Tf(core.MsgAPIUsageRefusingTitle, u.cfg.name),
+			body:  strings.Join(lines, "\n"),
+			sent: func() {
+				for _, c := range refusing {
+					c.AlertedAt = now
 				}
 			},
 			outbox: true,

@@ -238,6 +238,8 @@ const (
 	MsgAPIUsageStuckTitle        MsgKey = "api_usage_stuck_title"
 	MsgAPIUsageStuckBody         MsgKey = "api_usage_stuck_body"
 	MsgAPIUsageStuckAsideBody    MsgKey = "api_usage_stuck_aside_body"
+	MsgAPIUsageRefusingTitle     MsgKey = "api_usage_refusing_title"
+	MsgAPIUsageRefusingBody      MsgKey = "api_usage_refusing_body"
 	MsgPermissionPrompt          MsgKey = "permission_prompt"
 	MsgPermissionAllowed         MsgKey = "permission_allowed"
 	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
@@ -1060,6 +1062,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 有 %d 則訊息因平台內部錯誤連續 6 小時發不出去，沒有送達，已移出佇列，在待發檔案裡保留 30 天。",
 		LangJapanese:           "⚠️ %d 件のメッセージはプラットフォーム側のエラーで 6 時間送信できず、届いていません。保留ファイルに 30 日間残ります。",
 		LangSpanish:            "⚠️ %d mensajes no se entregaron: fallaron durante 6 horas por errores de la plataforma. Se guardan 30 días en el archivo de pendientes.",
+	},
+	MsgAPIUsageRefusingTitle: {
+		LangEnglish:            "%s: a chat takes no messages",
+		LangChinese:            "%s 有会话什么消息都不收",
+		LangTraditionalChinese: "%s 有會話什麼訊息都不收",
+		LangJapanese:           "%s:メッセージを一切受け付けないチャットがあります",
+		LangSpanish:            "%s: un chat no acepta mensajes",
+	},
+	MsgAPIUsageRefusingBody: {
+		LangEnglish:            "%d chats have refused every message for over an hour; the bot may have been removed. The messages are kept and go out once the chat takes them.",
+		LangChinese:            "有 %d 个会话连续拒收满 1 小时，可能是机器人被移出了。消息都留着，恢复后自动补发。",
+		LangTraditionalChinese: "有 %d 個會話連續拒收滿 1 小時，可能是機器人被移出了。訊息都留著，恢復後自動補發。",
+		LangJapanese:           "%d 件のチャットが 1 時間以上すべてのメッセージを拒否しています。ボットが外された可能性があります。メッセージは保持され、復旧後に送信されます。",
+		LangSpanish:            "%d chats llevan más de una hora rechazando todos los mensajes; quizá se quitó el bot. Los mensajes se conservan y saldrán cuando el chat los acepte.",
 	},
 	MsgAPIUsageHeldAttachment: {
 		LangEnglish:            "📎 Attachment not sent, please send it again: %s",
