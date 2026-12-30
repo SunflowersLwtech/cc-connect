@@ -221,6 +221,20 @@ const (
 	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse             MsgKey = "empty_response"
 	MsgUsageLimitQueued          MsgKey = "usage_limit_queued"
+	MsgAPIUsageWarnTitle         MsgKey = "api_usage_warn_title"
+	MsgAPIUsageWarnBody          MsgKey = "api_usage_warn_body"
+	MsgAPIUsageUsedUpTitle       MsgKey = "api_usage_used_up_title"
+	MsgAPIUsageUsedUpBody        MsgKey = "api_usage_used_up_body"
+	MsgAPIUsageHeldHeader        MsgKey = "api_usage_held_header"
+	MsgAPIUsageHeldDropped       MsgKey = "api_usage_held_dropped"
+	MsgAPIUsageHeldAttachment    MsgKey = "api_usage_held_attachment"
+	MsgAPIUsageHeldInParts       MsgKey = "api_usage_held_in_parts"
+	MsgAPIUsageNearlyFullTitle   MsgKey = "api_usage_nearly_full_title"
+	MsgAPIUsageNearlyFullBody    MsgKey = "api_usage_nearly_full_body"
+	MsgAPIUsageDroppedTitle      MsgKey = "api_usage_dropped_title"
+	MsgAPIUsageDroppedBody       MsgKey = "api_usage_dropped_body"
+	MsgAPIUsageRejectedTitle     MsgKey = "api_usage_rejected_title"
+	MsgAPIUsageRejectedBody      MsgKey = "api_usage_rejected_body"
 	MsgPermissionPrompt          MsgKey = "permission_prompt"
 	MsgPermissionAllowed         MsgKey = "permission_allowed"
 	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
@@ -931,6 +945,104 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⏳ 已排隊，額度恢復後處理。",
 		LangJapanese:           "⏳ キューに追加しました。上限が回復したら実行します。",
 		LangSpanish:            "⏳ En cola: se ejecutará cuando se restablezca el límite.",
+	},
+	MsgAPIUsageWarnTitle: {
+		LangEnglish:            "%s API: %d calls this month",
+		LangChinese:            "%s 接口本月已调用 %d 次",
+		LangTraditionalChinese: "%s 介面本月已呼叫 %d 次",
+		LangJapanese:           "%s API:今月の呼び出し %d 回",
+		LangSpanish:            "API de %s: %d llamadas este mes",
+	},
+	MsgAPIUsageWarnBody: {
+		LangEnglish:            "Passed the warning line of %d.",
+		LangChinese:            "已超过 %d 次的提醒线。",
+		LangTraditionalChinese: "已超過 %d 次的提醒線。",
+		LangJapanese:           "警告ライン %d 回を超えました。",
+		LangSpanish:            "Se superó la línea de aviso de %d.",
+	},
+	MsgAPIUsageUsedUpTitle: {
+		LangEnglish:            "%s API quota used up for this month",
+		LangChinese:            "%s 接口本月额度已用完",
+		LangTraditionalChinese: "%s 介面本月額度已用完",
+		LangJapanese:           "%s API の今月の上限に達しました",
+		LangSpanish:            "Cuota mensual de la API de %s agotada",
+	},
+	MsgAPIUsageUsedUpBody: {
+		LangEnglish:            "%d messages waiting.",
+		LangChinese:            "有 %d 条待看。",
+		LangTraditionalChinese: "有 %d 則待看。",
+		LangJapanese:           "未送信のメッセージが %d 件あります。",
+		LangSpanish:            "%d mensajes en espera.",
+	},
+	MsgAPIUsageHeldHeader: {
+		LangEnglish:            "📬 %d messages held while the API quota was used up:",
+		LangChinese:            "📬 接口额度用完期间攒下的 %d 条消息：",
+		LangTraditionalChinese: "📬 介面額度用完期間累積的 %d 則訊息：",
+		LangJapanese:           "📬 API の上限中に保留したメッセージ %d 件:",
+		LangSpanish:            "📬 %d mensajes retenidos mientras la cuota de la API estaba agotada:",
+	},
+	MsgAPIUsageHeldDropped: {
+		LangEnglish:            "⚠️ %d older messages were dropped because the queue was full.",
+		LangChinese:            "⚠️ 待发文件满了，最早的 %d 条没有保留。",
+		LangTraditionalChinese: "⚠️ 待發檔案已滿，最早的 %d 則沒有保留。",
+		LangJapanese:           "⚠️ 保留キューが満杯のため、古い %d 件は破棄されました。",
+		LangSpanish:            "⚠️ Se descartaron %d mensajes antiguos porque la cola estaba llena.",
+	},
+	MsgAPIUsageHeldInParts: {
+		LangEnglish:            "📬 %d messages were held while the API quota was used up. They could not be sent as one message, so they follow in parts:",
+		LangChinese:            "📬 接口额度用完期间攒下 %d 条消息，合成一条发不出去，下面分开发：",
+		LangTraditionalChinese: "📬 介面額度用完期間累積 %d 則訊息，合成一則發不出去，下面分開發：",
+		LangJapanese:           "📬 API の上限中に保留したメッセージ %d 件。1 件にまとめて送信できなかったため、分けて送ります:",
+		LangSpanish:            "📬 %d mensajes retenidos mientras la cuota de la API estaba agotada. No se pudieron enviar en uno solo; siguen por partes:",
+	},
+	MsgAPIUsageNearlyFullTitle: {
+		LangEnglish:            "%s: the file of waiting messages is nearly full",
+		LangChinese:            "%s 待发文件快满了",
+		LangTraditionalChinese: "%s 待發檔案快滿了",
+		LangJapanese:           "%s:保留ファイルがもうすぐ満杯です",
+		LangSpanish:            "%s: el archivo de pendientes está casi lleno",
+	},
+	MsgAPIUsageNearlyFullBody: {
+		LangEnglish:            "%d messages waiting, %d%% full. Once it is full the oldest are dropped.",
+		LangChinese:            "有 %d 条待看，已用 %d%%。满了会丢最早的。",
+		LangTraditionalChinese: "有 %d 則待看，已用 %d%%。滿了會丟最早的。",
+		LangJapanese:           "未送信 %d 件、使用率 %d%%。満杯になると古いものから破棄されます。",
+		LangSpanish:            "%d mensajes en espera, %d%% ocupado. Cuando se llene se descartarán los más antiguos.",
+	},
+	MsgAPIUsageDroppedTitle: {
+		LangEnglish:            "%s: waiting messages dropped",
+		LangChinese:            "%s 待发文件满了，丢了消息",
+		LangTraditionalChinese: "%s 待發檔案滿了，丟了訊息",
+		LangJapanese:           "%s:保留メッセージが破棄されました",
+		LangSpanish:            "%s: se descartaron mensajes pendientes",
+	},
+	MsgAPIUsageDroppedBody: {
+		LangEnglish:            "The %d oldest messages were dropped because the file was full.",
+		LangChinese:            "文件满了，最早的 %d 条没有保留。",
+		LangTraditionalChinese: "檔案滿了，最早的 %d 則沒有保留。",
+		LangJapanese:           "ファイルが満杯のため、古い %d 件を破棄しました。",
+		LangSpanish:            "Se descartaron los %d mensajes más antiguos porque el archivo estaba lleno.",
+	},
+	MsgAPIUsageRejectedTitle: {
+		LangEnglish:            "%s refused held messages",
+		LangChinese:            "%s 拒收了代存的消息",
+		LangTraditionalChinese: "%s 拒收了代存的訊息",
+		LangJapanese:           "%s が保留メッセージを拒否しました",
+		LangSpanish:            "%s rechazó mensajes retenidos",
+	},
+	MsgAPIUsageRejectedBody: {
+		LangEnglish:            "⚠️ %d messages could not be delivered: the platform refused their content. They are kept in the outbox file for 30 days.",
+		LangChinese:            "⚠️ 有 %d 条消息因内容被平台拒收，没有送达，在待发文件里保留 30 天。",
+		LangTraditionalChinese: "⚠️ 有 %d 則訊息因內容被平台拒收，沒有送達，在待發檔案裡保留 30 天。",
+		LangJapanese:           "⚠️ %d 件のメッセージは内容を理由に拒否され、届いていません。保留ファイルに 30 日間残ります。",
+		LangSpanish:            "⚠️ %d mensajes no se entregaron: la plataforma rechazó su contenido. Se guardan 30 días en el archivo de pendientes.",
+	},
+	MsgAPIUsageHeldAttachment: {
+		LangEnglish:            "📎 Attachment not sent, please send it again: %s",
+		LangChinese:            "📎 附件没有发出，需要重新发送：%s",
+		LangTraditionalChinese: "📎 附件沒有發出，需要重新傳送：%s",
+		LangJapanese:           "📎 添付ファイルは未送信です。再送してください:%s",
+		LangSpanish:            "📎 Archivo adjunto no enviado; envíelo de nuevo: %s",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",

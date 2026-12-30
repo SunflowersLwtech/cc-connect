@@ -404,6 +404,8 @@ level = "info" # debug, info, warn, error
 #                            # 静默模式：不发送定时任务开始执行的通知消息（默认 false）
 # session_mode = "reuse"     # Default session mode for all cron jobs: "reuse" (default) or "new_per_run"
 #                            # 定时任务默认会话模式："reuse"（复用活跃会话）或 "new_per_run"（每次新建会话）
+# fail_undelivered = false   # Record a cron or timer run as failed when its result could not be sent (default: false = completed)
+#                            # 结果没发出去的定时任务记为失败（默认 false：仍记为完成）
 
 # =============================================================================
 # Webhook / 外部 Webhook 端点
@@ -1117,6 +1119,38 @@ app_secret = "your-feishu-app-secret"
 #                              # 都是独立事件，cc-connect 会在窗口内将它们合并成一条多图消息再分发；如果你的
 #                              # 网络或设备发送间隔超过 500ms 且仍被拆成多轮，可调高（如 800–1200ms）；如果
 #                              # 只是单图发送，希望响应更快，也可以适当调低。
+
+# Monthly API quota (off by default). Feishu limits the OpenAPI calls all custom apps of an
+# organization make together in a calendar month (10,000 on the free plan). With this table the bot
+# counts its calls, warns before the limit, and once the limit is hit (code 99991403) stops calling,
+# keeps outgoing messages in a file, and sends them as one message per chat when the quota is back.
+# Files in the data directory: feishu-api-usage.json (counts) and feishu-api-usage-outbox.json
+# (waiting messages, mode 0600). Attachments are not kept, only a line naming them.
+# Give every project whose app belongs to the same organization the same table: they share one count.
+# 每月接口额度（默认关闭）。飞书按组织、按自然月限制自建应用的接口调用总次数（免费版 1 万次）。
+# 开启后机器人自己计数，快用完时提醒；用完（错误码 99991403）后不再调用，要发的消息存进本地文件，
+# 额度恢复后每个会话合成一条补发。附件不保存，只留一行文件名。同一组织的多个项目请写相同的配置，共用一份计数。
+#
+# [projects.platforms.options.api_usage]
+# enabled = true
+# alert_thresholds = [7000, 9000]   # Warn once a month at each (default shown) / 每月到这些次数各提醒一次（默认值如左）
+# alert_command = ["/usr/local/bin/notify", "{title}", "{body}"]
+#                                   # Program and arguments, run without a shell; must exit 0, else it is tried again.
+#                                   # Without it alerts go to the log only. Alerts never contain message text.
+#                                   # 提醒时执行的程序和参数（不经过 shell，退出码非 0 会重试）；不配则只写日志。提醒里没有消息正文。
+# calibration = "2026-12:6500"      # Set this month's count once, to the number in the admin console
+#                                   # 把某个月的计数校准成管理后台显示的数字（每个值只生效一次）
+# probe_interval_mins = 360         # While used up, let one call through this often to see if the quota is back
+#                                   # 用完期间每隔多久放一次真实调用试探是否恢复
+# outbox_max_items = 500            # Waiting messages kept; beyond either limit the oldest are dropped,
+# outbox_max_bytes = 2097152        # and the resend says how many (minimum 262144 bytes)
+#                                   # 待发文件的条数和字节上限；超出时丢最早的，补发时会写明丢了几条
+#                                   # Alerts: once at 80% full, and with the number of messages dropped.
+#                                   # 用到八成提醒一次；丢了消息会提醒丢了几条
+#                                   # A message Feishu refuses for its content is set aside in the same file ("rejected", 30 days) and reported.
+#                                   # 因内容被飞书拒收的消息单独留在同一文件的 rejected 里（30 天），并会提醒
+# tenant = "second-org"             # Only when projects here use apps of different organizations: a separate count for each
+#                                   # 仅当项目分属不同组织时填写，各自单独计数
 
 # Lark (International Version) / Lark 国际版
 # Lark now supports WebSocket long-connection too; webhook mode is only needed

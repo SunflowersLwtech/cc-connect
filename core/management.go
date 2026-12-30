@@ -1342,7 +1342,12 @@ func (m *ManagementServer) handleProjectSend(w http.ResponseWriter, r *http.Requ
 		mgmtError(w, http.StatusBadRequest, "message is required")
 		return
 	}
-	if err := e.SendToSession(body.SessionKey, body.Message); err != nil {
+	err := e.SendToSession(body.SessionKey, body.Message)
+	if errors.Is(err, ErrMessageHeld) {
+		mgmtOK(w, "message held; it will be delivered automatically, do not send it again")
+		return
+	}
+	if err != nil {
 		mgmtError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

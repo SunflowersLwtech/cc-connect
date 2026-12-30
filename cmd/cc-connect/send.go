@@ -58,15 +58,28 @@ func runSend(args []string) {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", strings.TrimSpace(string(body)))
+	text, ok := sendResult(resp.StatusCode, body)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", text)
 		os.Exit(1)
 	}
-
-	fmt.Println("Message sent successfully.")
+	fmt.Println(text)
 }
 
 var errSendUsage = errors.New("show send usage")
+
+// sendResult is what to print for the server's answer, and whether the send
+// succeeded. A held message counts as sent: it will be delivered without
+// anyone sending it again.
+func sendResult(status int, body []byte) (string, bool) {
+	switch status {
+	case http.StatusOK:
+		return "Message sent successfully.", true
+	case http.StatusAccepted:
+		return "Message held: the platform's API quota is used up. It will be delivered automatically; do not send it again.", true
+	}
+	return strings.TrimSpace(string(body)), false
+}
 
 func parseSendArgs(args []string) (core.SendRequest, string, error) {
 	var req core.SendRequest
@@ -149,6 +162,8 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 			}
 		case "--at-all":
 			req.AtAll = true
+		case "--require-delivery":
+			req.RequireDelivery = true
 		case "--data-dir":
 			if i+1 >= len(args) {
 				return req, "", fmt.Errorf("--data-dir requires a value")
@@ -382,6 +397,9 @@ Options:
       --stdin              Read message from stdin (best for long/special-char messages)
       --at-users <ids>     @ user IDs, comma-separated (DingTalk)
       --at-all             @ everyone (DingTalk)
+      --require-delivery   Fail when the message cannot be delivered now. By default a
+                           message sent while the platform's API quota is used up is held,
+                           delivered later, and counts as sent (text, images, files)
   -p, --project <name>     Target project (optional if only one project)
   -s, --session <key>      Target session key (optional, picks first active)
       --data-dir <path>    Data directory (default: ~/.cc-connect)

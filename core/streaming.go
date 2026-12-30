@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -312,7 +313,18 @@ func (sp *streamPreview) freeze() {
 				if sp.transform != nil {
 					text = sp.transform(text)
 				}
-				_ = updater.UpdateMessage(sp.ctx, sp.previewMsgID, text)
+				if err := updater.UpdateMessage(sp.ctx, sp.previewMsgID, text); errors.Is(err, ErrSendQuotaExhausted) {
+					// The preview stays cut off where the quota ran out, and
+					// the caller treats this text as delivered. Send it as a
+					// message, so that the platform can hold it.
+					full := sp.fullText
+					if sp.transform != nil {
+						full = sp.transform(full)
+					}
+					if err := sp.platform.Send(sp.ctx, sp.replyCtx, full); err != nil {
+						slog.Warn("stream preview: text left in a cut-off preview was not sent", "error", err)
+					}
+				}
 			}
 		}
 	}

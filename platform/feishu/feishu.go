@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -220,6 +221,9 @@ type Platform struct {
 	// When nil, defaults to fetchFreshTenantAccessToken. Indirected so unit
 	// tests can inject a stub without spinning up the full lark SDK.
 	fetchResourceToken func(ctx context.Context) (string, error)
+	// usage counts API calls and holds messages while the monthly quota is
+	// used up; nil unless api_usage is enabled.
+	usage *apiUsage
 }
 
 // defaultImageBatchWindow is the quiet period after the last image in a
@@ -448,7 +452,20 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 	encryptKey, _ := opts["encrypt_key"].(string)
 
-	clientOpts := []lark.ClientOptionFunc{lark.WithHttpClient(newFeishuHTTPClient())}
+	usageCfg, err := parseAPIUsageConfig(name, opts)
+	if err != nil {
+		return nil, err
+	}
+	var usage *apiUsage
+	// counted wraps an HTTP client so that its calls are counted; without
+	// api_usage it returns the client itself.
+	counted := func(c *http.Client) *http.Client { return c }
+	if usageCfg != nil {
+		usage = sharedAPIUsage(*usageCfg)
+		counted = usage.client
+	}
+
+	clientOpts := []lark.ClientOptionFunc{lark.WithHttpClient(counted(newFeishuHTTPClient()))}
 	if domain != lark.FeishuBaseUrl {
 		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(domain))
 	}
@@ -472,7 +489,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		resolveMentions:            resolveMentionsOpt,
 		noReplyToTrigger:           noReplyToTrigger,
 		client:                     lark.NewClient(appID, appSecret, clientOpts...),
-		replayClient:               newFeishuReplayClient(appID, appSecret, domain),
+		replayClient:               newFeishuReplayClient(appID, appSecret, domain, counted(newFeishuHTTPClient())),
 		dedup:                      &core.MessageDedup{},
 		port:                       port,
 		callbackPath:               callbackPath,
@@ -481,9 +498,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		mentionMap:                 mentionMap,
 		imageBatch:                 make(map[string]*imageBatchEntry),
 		imageBatchWindow:           imageBatchWindow,
-		resourceDownloadHTTP:       &http.Client{Timeout: 60 * time.Second},
+		resourceDownloadHTTP:       counted(&http.Client{Timeout: 60 * time.Second}),
 		resourceChunkSize:          resourceChunkSize,
 		resourceMaxBytes:           defaultResourceMaxBytes,
+		usage:                      usage,
 	}
 	if !useInteractiveCard {
 		base.self = base
@@ -541,6 +559,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
 	p.handler = handler
 	p.mu.Unlock()
+	if p.usage != nil {
+		p.usage.start(p)
+	}
 
 	// In webhook mode (private/self-hosted Feishu/Lark), startup must not depend
 	// on a successful bot-info API call. Older private deployments may not support
@@ -3011,13 +3032,13 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
+	resolved := p.resolveMentionsInContent(ctx, rc.chatID, content)
+	msgType, msgBody := buildReplyContent(resolved)
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
-		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
+		return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
 	}
-	return p.replyMessage(ctx, rc, msgType, msgBody)
+	return p.holdOnQuota(ctx, rc, content, p.replyMessage(ctx, rc, msgType, msgBody))
 }
 
 // Send sends a message. When the original message ID is available, the message
@@ -3033,9 +3054,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return p.Reply(ctx, rctx, content)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
-	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
+	resolved := p.resolveMentionsInContent(ctx, rc.chatID, content)
+	msgType, msgBody := buildReplyContent(resolved)
+	return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
 }
 
 // SendWithStatusFooter implements core.StatusFooterSender: send a reply with
@@ -3061,12 +3082,16 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	processedFooter := sanitizeMarkdownURLs(preprocessFeishuMarkdown(footer))
 	cardJSON := buildCardJSONWithStatusFooter(processedBody, processedFooter)
 	if p.shouldUseThreadOrReplyAPI(rc) {
-		return p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		return p.holdOnQuota(ctx, rc, content, p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
 	}
-	return p.sendNewMessageToChat(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+	return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
 }
 
 func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttachment) error {
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(img.FileName, "image"), len(img.Data), p.uploadImageMessage(ctx, rctx, img))
+}
+
+func (p *Platform) uploadImageMessage(ctx context.Context, rctx any, img core.ImageAttachment) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: SendImage: invalid reply context type %T", p.tag(), rctx)
@@ -3115,6 +3140,10 @@ func (p *Platform) uploadImageKey(ctx context.Context, data []byte) (string, err
 }
 
 func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachment) error {
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(file.FileName, "attachment"), len(file.Data), p.uploadFileMessage(ctx, rctx, file))
+}
+
+func (p *Platform) uploadFileMessage(ctx context.Context, rctx any, file core.FileAttachment) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: SendFile: invalid reply context type %T", p.tag(), rctx)
@@ -3618,6 +3647,11 @@ func (p *Platform) fetchBotOpenID() (string, error) {
 	resp, err := p.client.Get(context.Background(),
 		"/open-apis/bot/v3/info", nil, larkcore.AccessTokenTypeTenant)
 	if err != nil {
+		if p.usage != nil && errors.Is(err, core.ErrSendQuotaExhausted) {
+			if openID := p.usage.botOpenID(p.appID); openID != "" {
+				return openID, nil
+			}
+		}
 		return "", fmt.Errorf("api call: %w", err)
 	}
 	var result struct {
@@ -3631,6 +3665,9 @@ func (p *Platform) fetchBotOpenID() (string, error) {
 	}
 	if result.Code != 0 {
 		return "", fmt.Errorf("api code=%d", result.Code)
+	}
+	if p.usage != nil {
+		p.usage.rememberBotOpenID(p.appID, result.Bot.OpenID)
 	}
 	return result.Bot.OpenID, nil
 }
@@ -3858,9 +3895,12 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 // replyMessageID is replyMessage that also returns the new message's ID
 // ("" if the API did not report one).
 func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType, content string) (string, error) {
+	reqBody := p.buildReplyMessageReqBody(rc, msgType, content)
+	uuid := messageUUID(ctx)
+	reqBody.Uuid = &uuid
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBody(rc, msgType, content)).
+		Body(reqBody).
 		Build()
 	var id string
 	err := p.withAttemptRetry(ctx, "reply", func(ctx context.Context) error {
@@ -3870,7 +3910,7 @@ func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType,
 				return fmt.Errorf("%s: reply api call: %w", p.tag(), err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+				return newAPIRejection(resp.ApiResp, resp.Code, fmt.Sprintf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg))
 			}
 			if resp.Data != nil && resp.Data.MessageId != nil {
 				id = *resp.Data.MessageId
@@ -3895,7 +3935,7 @@ func (p *Platform) createMessageID(ctx context.Context, chatID, msgType, content
 			ReceiveId(chatID).
 			MsgType(msgType).
 			Content(content).
-			Uuid(newMessageUUID()).
+			Uuid(messageUUID(ctx)).
 			Build()).
 		Build()
 	var id string
@@ -3906,7 +3946,7 @@ func (p *Platform) createMessageID(ctx context.Context, chatID, msgType, content
 				return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
+				return newAPIRejection(resp.ApiResp, resp.Code, fmt.Sprintf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg))
 			}
 			if resp.Data != nil && resp.Data.MessageId != nil {
 				id = *resp.Data.MessageId
@@ -3953,14 +3993,18 @@ func (p *Platform) replayAPIClient() *lark.Client {
 	p.replayClientMu.Lock()
 	defer p.replayClientMu.Unlock()
 	if p.replayClient == nil {
-		p.replayClient = newFeishuReplayClient(p.appID, p.appSecret, p.domain)
+		httpClient := newFeishuHTTPClient()
+		if p.usage != nil {
+			httpClient = p.usage.client(httpClient)
+		}
+		p.replayClient = newFeishuReplayClient(p.appID, p.appSecret, p.domain, httpClient)
 	}
 	return p.replayClient
 }
 
-func newFeishuReplayClient(appID, appSecret, domain string) *lark.Client {
+func newFeishuReplayClient(appID, appSecret, domain string, httpClient *http.Client) *lark.Client {
 	var opts []lark.ClientOptionFunc
-	opts = append(opts, lark.WithEnableTokenCache(false), lark.WithHttpClient(newFeishuHTTPClient()))
+	opts = append(opts, lark.WithEnableTokenCache(false), lark.WithHttpClient(httpClient))
 	if domain != "" && domain != lark.FeishuBaseUrl {
 		opts = append(opts, lark.WithOpenBaseUrl(domain))
 	}
@@ -5237,6 +5281,9 @@ func (p *Platform) updateCardEntity(ctx context.Context, h *feishuPreviewHandle,
 }
 
 func (p *Platform) Stop() error {
+	if p.usage != nil {
+		p.usage.stop(p)
+	}
 	// Issue #1618: stop the background supervisor that retries the
 	// bot-info API when startup discovery fails. Without this the
 	// goroutine could outlive the platform and leak into the next
@@ -5300,6 +5347,10 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 // Implements core.AudioSender interface.
 // Feishu audio messages require opus format; non-opus input is converted via ffmpeg.
 func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format string) error {
+	return p.noteUnsentAttachment(ctx, rctx, "audio."+format, len(audio), p.uploadAudioMessage(ctx, rctx, audio, format))
+}
+
+func (p *Platform) uploadAudioMessage(ctx context.Context, rctx any, audio []byte, format string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: SendAudio: invalid reply context type %T", p.tag(), rctx)
@@ -5377,6 +5428,10 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 // a download tile on some clients. The fallback path to SendFile in
 // engine.go preserves at least delivery when this happens.
 func (p *Platform) SendVideo(ctx context.Context, rctx any, video []byte, format string, fileName string) error {
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(fileName, "video.mp4"), len(video), p.uploadVideoMessage(ctx, rctx, video, format, fileName))
+}
+
+func (p *Platform) uploadVideoMessage(ctx context.Context, rctx any, video []byte, format string, fileName string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: SendVideo: invalid reply context type %T", p.tag(), rctx)
