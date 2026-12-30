@@ -233,7 +233,9 @@ type previewHoldingPlatform struct {
 func (p *previewHoldingPlatform) SendPreviewStart(context.Context, any, string) (any, error) {
 	return "h", nil
 }
-func (p *previewHoldingPlatform) UpdateMessage(context.Context, any, string) error { return p.updateErr }
+func (p *previewHoldingPlatform) UpdateMessage(context.Context, any, string) error {
+	return p.updateErr
+}
 
 // Text committed to a preview that can no longer be updated is handed over as
 // a message when the quota ran out, and only then.
@@ -243,7 +245,9 @@ func TestStreamPreview_FreezeWithoutQuotaSendsText(t *testing.T) {
 		want int
 	}{{nil, 0}, {errTestBroken, 0}, {ErrSendQuotaExhausted, 1}} {
 		p := &previewHoldingPlatform{newDeliveryPlatform(errTestHeld), c.err}
-		sp := newStreamPreview(DefaultStreamPreviewCfg(), p, "ctx", context.Background(), nil)
+		cfg := DefaultStreamPreviewCfg()
+		cfg.MaxChars = 5 // the preview itself is cut short; the message must not be
+		sp := newStreamPreview(cfg, p, "ctx", context.Background(), nil)
 		sp.previewMsgID = "h"
 		sp.fullText = "the whole text"
 		sp.freeze()

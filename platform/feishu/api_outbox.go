@@ -6,17 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 // Messages that cannot be sent because the monthly API quota is used up are
 // kept in the outbox file. When the quota is back, each chat gets what it
 // missed as one message, and only what was sent leaves the file.
+//
+// If Feishu refuses such a message for what is in it (content audit, size,
+// card syntax), it is sent in smaller and smaller parts to find the culprit.
+// A single message that is refused even as plain text is moved to "rejected"
+// in the file, and the chat and the alert command are told. It stays there
+// for rejectedKept, or until the file is full.
 //
 // The file is bounded by outbox_max_items and outbox_max_bytes. When it is
 // full the oldest messages are dropped, and the resend says how many.
@@ -36,7 +45,17 @@ const (
 
 	flushRetryInitial = 10 * time.Minute
 	flushRetryMax     = 6 * time.Hour
+
+	// resendTimeout bounds one resend including its retries, some of whose
+	// lookups have no deadline of their own.
+	resendTimeout = 5 * time.Minute
+
+	rejectedKept = 30 * 24 * time.Hour
 )
+
+// resendPause keeps the parts of a refused message below the rate limit of a
+// chat (5 per second). It is a var so tests can remove it.
+var resendPause = 300 * time.Millisecond
 
 // heldTarget is where a held message goes.
 type heldTarget struct {
@@ -62,6 +81,8 @@ type heldMessage struct {
 	Target heldTarget `json:"target"`
 	At     time.Time  `json:"at"`
 	Text   string     `json:"text"`
+	// Code is Feishu's error code, for a rejected message.
+	Code int `json:"code,omitempty"`
 
 	size int
 }
@@ -75,6 +96,10 @@ type droppedMessages struct {
 type apiOutbox struct {
 	Entries []*heldMessage              `json:"entries"`
 	Dropped map[string]*droppedMessages `json:"dropped,omitempty"` // by target key
+	// Rejected are messages Feishu refused to take; Unreported is how many of
+	// them the alert command has not been told about.
+	Rejected   []*heldMessage `json:"rejected,omitempty"`
+	Unreported int            `json:"rejected_unreported,omitempty"`
 
 	bytes int
 }
@@ -90,13 +115,20 @@ func (o *apiOutbox) measure() {
 	for _, m := range o.Entries {
 		o.bytes += m.measure()
 	}
+	for _, m := range o.Rejected {
+		o.bytes += m.measure()
+	}
 }
 
-// add appends a message and drops the oldest ones beyond the limits. It
-// returns how many it dropped.
+// add appends a message and drops the oldest ones beyond the limits, rejected
+// ones (already reported) first. It returns how many waiting ones it dropped.
 func (o *apiOutbox) add(m *heldMessage, maxItems, maxBytes int) (dropped int) {
 	o.Entries = append(o.Entries, m)
 	o.bytes += m.measure()
+	for len(o.Rejected) > 0 && (len(o.Entries)+len(o.Rejected) > maxItems || o.bytes > maxBytes) {
+		o.bytes -= o.Rejected[0].size
+		o.Rejected = o.Rejected[1:]
+	}
 	for len(o.Entries) > 1 && (len(o.Entries) > maxItems || o.bytes > maxBytes) {
 		old := o.Entries[0]
 		o.Entries = o.Entries[1:]
@@ -245,6 +277,16 @@ type heldBatch struct {
 	entries []*heldMessage
 	dropped int
 	content string
+	plain   bool // send as plain text
+}
+
+// composeHeld writes messages one below the other, each with its time.
+func composeHeld(entries []*heldMessage) string {
+	parts := make([]string, len(entries))
+	for i, m := range entries {
+		parts[i] = "**" + m.At.In(apiQuotaZone).Format("01-02 15:04") + "**\n" + m.Text
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // nextBatch builds the next message for key: every message waiting for that
@@ -266,8 +308,8 @@ func (u *apiUsage) nextBatch(key string) *heldBatch {
 		if len(entries) > 0 {
 			parts = append(parts, i18n.Tf(core.MsgAPIUsageHeldHeader, len(entries)))
 		}
-		for _, m := range entries {
-			parts = append(parts, "**"+m.At.In(apiQuotaZone).Format("01-02 15:04")+"**\n"+m.Text)
+		if len(entries) > 0 {
+			parts = append(parts, composeHeld(entries))
 		}
 		return strings.Join(parts, "\n\n")
 	}
@@ -319,6 +361,76 @@ func (u *apiUsage) batchSent(key string, b *heldBatch) {
 	u.saveOutbox()
 }
 
+// setAside moves a message Feishu refuses to take out of the queue.
+func (u *apiUsage) setAside(m *heldMessage, code int) {
+	u.mu.Lock()
+	waiting := len(u.outbox.Entries)
+	u.outbox.Entries = slices.DeleteFunc(u.outbox.Entries, func(e *heldMessage) bool { return e.ID == m.ID })
+	if len(u.outbox.Entries) == waiting { // dropped meanwhile, and counted as such
+		u.mu.Unlock()
+		return
+	}
+	u.outbox.bytes -= m.size
+	m.Code = code
+	u.outbox.bytes += m.measure()
+	u.outbox.Rejected = append(u.outbox.Rejected, m)
+	u.outbox.Unreported++
+	name := u.cfg.name
+	u.mu.Unlock()
+	slog.Error(name+": Feishu refuses a held message; set aside in the outbox file", "id", m.ID, "code", code, "content_len", len(m.Text))
+	u.saveOutbox()
+}
+
+// expireRejected forgets rejected messages older than rejectedKept.
+func (u *apiUsage) expireRejected() {
+	u.mu.Lock()
+	now, n := u.now(), len(u.outbox.Rejected)
+	u.outbox.Rejected = slices.DeleteFunc(u.outbox.Rejected, func(m *heldMessage) bool {
+		old := now.Sub(m.At) > rejectedKept
+		if old {
+			u.outbox.bytes -= m.size
+		}
+		return old
+	})
+	changed := len(u.outbox.Rejected) != n
+	u.mu.Unlock()
+	if changed {
+		u.saveOutbox()
+	}
+}
+
+// apiRejection is the error of a call that Feishu answered with an error code.
+type apiRejection struct {
+	status, code int
+	text         string
+}
+
+func (e *apiRejection) Error() string { return e.text }
+
+func newAPIRejection(resp *larkcore.ApiResp, code int, text string) error {
+	e := &apiRejection{code: code, text: text}
+	if resp != nil {
+		e.status = resp.StatusCode
+	}
+	return e
+}
+
+// rejectionCode returns the code of an error that sending the same request
+// again will not cure. Codes from 99990000 up come from the gateway (token,
+// permission, rate, quota) and the listed ones are rate limits: they say
+// nothing about the message.
+func rejectionCode(err error) (int, bool) {
+	var r *apiRejection
+	if !errors.As(err, &r) || r.status >= 500 || r.status == http.StatusTooManyRequests || r.code >= 99990000 {
+		return 0, false
+	}
+	switch r.code {
+	case 230020, 11232, 11233, 11247:
+		return 0, false
+	}
+	return r.code, true
+}
+
 // dueTargets lists the targets of app appID with something to send now. During
 // an outage there are none, except when a probe is due: the resend is then the
 // probe.
@@ -352,6 +464,7 @@ func (u *apiUsage) dueTargets(appID string) []string {
 // cannot be reached keeps its messages and is tried again later; it does not
 // hold up the others.
 func (u *apiUsage) flushOutbox(ctx context.Context) {
+	u.expireRejected()
 	u.runMu.Lock()
 	platforms := append([]*Platform(nil), u.platforms...)
 	u.runMu.Unlock()
@@ -364,6 +477,11 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 		for _, key := range u.dueTargets(p.appID) {
 			for b := u.nextBatch(key); b != nil; b = u.nextBatch(key) {
 				err := p.sendHeld(ctx, b)
+				apart := false
+				if code, rejected := rejectionCode(err); rejected && len(b.entries) > 0 {
+					slog.Warn(p.tag()+": held messages refused; sending them in parts", "messages", len(b.entries), "code", code)
+					err, apart = u.sendInParts(ctx, p, key, b), true
+				}
 				if err != nil && (errors.Is(err, core.ErrSendQuotaExhausted) || ctx.Err() != nil) {
 					return
 				}
@@ -376,6 +494,9 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 					slog.Error(p.tag()+": resending held messages failed; keeping them", "messages", len(b.entries), "retry_in", delay, "error", err)
 					break
 				}
+				if apart {
+					continue // each part was taken off the queue by itself
+				}
 				u.batchSent(key, b)
 				slog.Info(p.tag()+": held messages delivered", "messages", len(b.entries), "dropped", b.dropped)
 			}
@@ -383,9 +504,87 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 	}
 }
 
+// sendInParts sends the messages of b, which was refused as a whole, in halves
+// down to single messages, and sets aside the ones refused alone. It starts
+// with a short notice: when that is refused too, the reason is the chat and
+// not what the messages say, and all of them stay queued. The error, if any,
+// is why it stopped; the messages not dealt with are still queued then.
+func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *heldBatch) error {
+	i18n := u.i18n()
+	notice := i18n.Tf(core.MsgAPIUsageHeldInParts, len(b.entries))
+	if b.dropped > 0 {
+		notice = i18n.Tf(core.MsgAPIUsageHeldDropped, b.dropped) + "\n\n" + notice
+	}
+	// The refused message may have been the probe of an outage, which left it
+	// open whether the quota is back. The notice settles that.
+	u.allowProbe()
+	if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: notice}); err != nil {
+		return err
+	}
+	u.batchSent(key, &heldBatch{dropped: b.dropped})
+
+	pause := func() {
+		select {
+		case <-ctx.Done():
+		case <-time.After(resendPause):
+		}
+	}
+	rejected := 0
+	var send func(entries []*heldMessage) error
+	halves := func(entries []*heldMessage) error {
+		if err := send(entries[:len(entries)/2]); err != nil {
+			return err
+		}
+		return send(entries[len(entries)/2:])
+	}
+	send = func(entries []*heldMessage) error {
+		part := &heldBatch{target: entries[len(entries)-1].Target, entries: entries, content: composeHeld(entries)}
+		pause()
+		err := p.sendHeld(ctx, part)
+		if _, refused := rejectionCode(err); refused && len(entries) == 1 {
+			part.plain = true // it may be the markup
+			pause()
+			err = p.sendHeld(ctx, part)
+		}
+		if err == nil {
+			u.batchSent(key, part)
+			slog.Info(p.tag()+": held messages delivered", "messages", len(entries))
+			return nil
+		}
+		code, refused := rejectionCode(err)
+		if !refused {
+			return err
+		}
+		if len(entries) > 1 {
+			return halves(entries)
+		}
+		u.setAside(entries[0], code)
+		rejected++
+		return nil
+	}
+	var err error
+	if len(b.entries) == 1 {
+		err = send(b.entries)
+	} else {
+		err = halves(b.entries)
+	}
+	if rejected > 0 {
+		pause()
+		if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: i18n.Tf(core.MsgAPIUsageRejectedBody, rejected)}); err != nil {
+			slog.Error(p.tag()+": could not tell the chat about refused messages", "messages", rejected, "error", err)
+		}
+	}
+	return err
+}
+
 func (p *Platform) sendHeld(ctx context.Context, b *heldBatch) error {
+	ctx, cancel := context.WithTimeout(ctx, resendTimeout)
+	defer cancel()
 	content := p.resolveMentionsInContent(ctx, b.target.ChatID, b.content)
 	msgType, body := buildReplyContent(content)
+	if b.plain {
+		msgType, body = larkim.MsgTypeText, heldTextBody(content)
+	}
 	if msgType != larkim.MsgTypeText && requestBytes(body) > heldFormattedMaxBytes {
 		msgType, body = larkim.MsgTypeText, heldTextBody(content)
 	}

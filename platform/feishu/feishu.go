@@ -3907,7 +3907,7 @@ func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType,
 				return fmt.Errorf("%s: reply api call: %w", p.tag(), err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+				return newAPIRejection(resp.ApiResp, resp.Code, fmt.Sprintf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg))
 			}
 			if resp.Data != nil && resp.Data.MessageId != nil {
 				id = *resp.Data.MessageId
@@ -3943,7 +3943,7 @@ func (p *Platform) createMessageID(ctx context.Context, chatID, msgType, content
 				return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
 			}
 			if !resp.Success() {
-				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
+				return newAPIRejection(resp.ApiResp, resp.Code, fmt.Sprintf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg))
 			}
 			if resp.Data != nil && resp.Data.MessageId != nil {
 				id = *resp.Data.MessageId

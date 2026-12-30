@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+func init() { resendPause = 0 }
 
 // backInService ends the outage: the API answers again and a probe is due.
 func (e *quotaEnv) backInService() {
@@ -59,8 +62,8 @@ func TestAPIOutbox_FailedResendKeepsMessages(t *testing.T) {
 	e.srv.take()
 	e.tick()
 	e.tick()
-	if n := len(e.srv.take()); n != 1 {
-		t.Errorf("%d attempts, want 1 before the retry delay", n)
+	if n := len(e.srv.take()); n != 2 { // the resend, then the notice that shows it is the chat
+		t.Errorf("%d calls, want 2 before the retry delay", n)
 	}
 	data, _ := os.ReadFile(e.u.cfg.outboxPath)
 	if e.waiting() != 1 || !strings.Contains(string(data), "alpha") {
@@ -95,7 +98,7 @@ func TestAPIOutbox_ChatsAreNotMixed(t *testing.T) {
 	e.tick()
 	for _, c := range e.srv.take() {
 		toA, toB := strings.Contains(c.Body, "oc_a"), strings.Contains(c.Body, "oc_b")
-		if toA == toB || strings.Contains(c.text(), "for a") != toA || strings.Contains(c.text(), "for b") != toB {
+		if toA == toB || (toB && !strings.Contains(c.text(), "for b")) || (toA && strings.Contains(c.text(), "for b")) || (toB && strings.Contains(c.text(), "for a")) {
 			t.Errorf("wrong content for the chat: %s", c.Body)
 		}
 	}
@@ -239,5 +242,209 @@ func TestAPIOutbox_CardsAndAttachments(t *testing.T) {
 	}
 	if strings.Contains(c[0].text(), `\"schema\"`) {
 		t.Errorf("raw card JSON in the resent message: %s", c[0].text())
+	}
+}
+
+const auditRefusal = `{"code":230028,"msg":"The messages do NOT pass the audit"}`
+
+// refuse makes the API reject every request containing word.
+func (e *quotaEnv) refuse(word string) {
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, word) {
+			return 400, auditRefusal
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+}
+
+// newMonth moves the clock past the end of the outage.
+func (e *quotaEnv) newMonth() {
+	e.srv.take()
+	e.takeAlerts()
+	e.clock = time.Date(2026, 4, 1, 0, 1, 0, 0, apiQuotaZone)
+}
+
+// arrived is the text of the calls that were not refused.
+func arrived(calls []apiCall, word string) string {
+	var b strings.Builder
+	for _, c := range calls {
+		if !strings.Contains(c.Body, word) {
+			b.WriteString(c.text() + "\n")
+		}
+	}
+	return b.String()
+}
+
+// A message the API refuses for its content does not hold up the others: they
+// arrive in the same round, and the refused one is kept apart and reported
+// once in the chat and once through the alert command.
+func TestAPIOutbox_RefusedMessageDoesNotBlockTheChat(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	for _, s := range []string{"decision-1", "POISON", "decision-2"} {
+		e.mustHold(s)
+	}
+	e.newMonth()
+	e.refuse("POISON")
+	e.tick()
+	got := arrived(e.srv.take(), "POISON")
+	for _, want := range []string{"3 messages were held", "decision-1", "decision-2", "1 messages could not be delivered"} {
+		if strings.Count(got, want) != 1 {
+			t.Errorf("%q arrived %d times, want once:\n%s", want, strings.Count(got, want), got)
+		}
+	}
+	e.restart()
+	e.tick()
+	e.tick()
+	want := []string{"notify", "feishu refused held messages", "⚠️ 1 messages could not be delivered: the platform refused their content. They are kept in the outbox file for 30 days."}
+	if a := e.takeAlerts(); len(a) != 1 || !slices.Equal(a[0], want) {
+		t.Errorf("alerts = %q, want one %q", a, want)
+	}
+	if e.waiting() != 0 || len(e.u.outbox.Rejected) != 1 || e.u.outbox.Rejected[0].Text != "POISON" || e.u.outbox.Rejected[0].Code != 230028 {
+		t.Errorf("waiting %d, rejected %+v", e.waiting(), e.u.outbox.Rejected)
+	}
+	if c := e.srv.take(); len(c) != 0 {
+		t.Errorf("sent again: %v", c)
+	}
+	e.restart() // the report is not repeated by a new process
+	e.tick()
+	if a := e.takeAlerts(); len(a) != 0 {
+		t.Errorf("reported again: %q", a)
+	}
+	e.clock = e.clock.Add(rejectedKept)
+	e.tick()
+	if data, _ := os.ReadFile(e.u.cfg.outboxPath); strings.Contains(string(data), "POISON") || e.u.outbox.bytes != 0 {
+		t.Errorf("rejected message kept too long: %s (%d bytes)", data, e.u.outbox.bytes)
+	}
+}
+
+// Finding the culprit takes few calls: they use the quota.
+func TestAPIOutbox_RefusedMessageIsFoundByHalving(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	for i := range 64 {
+		if i == 20 {
+			e.mustHold("POISON")
+		}
+		e.mustHold(fmt.Sprintf("message-%02d;", i))
+	}
+	e.newMonth()
+	e.refuse("POISON")
+	e.tick()
+	calls := e.srv.take()
+	got := arrived(calls, "POISON")
+	for i := range 64 {
+		if strings.Count(got, fmt.Sprintf("message-%02d;", i)) != 1 {
+			t.Errorf("message %d arrived %d times", i, strings.Count(got, fmt.Sprintf("message-%02d;", i)))
+		}
+	}
+	if len(calls) > 18 {
+		t.Errorf("%d calls", len(calls))
+	}
+}
+
+func TestAPIOutbox_OnlyMessageRefused(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("POISON")
+	e.newMonth()
+	e.refuse("POISON")
+	e.tick()
+	if e.waiting() != 0 || len(e.u.outbox.Rejected) != 1 {
+		t.Errorf("waiting %d, rejected %d", e.waiting(), len(e.u.outbox.Rejected))
+	}
+}
+
+// Refused as a card, accepted as plain text.
+func TestAPIOutbox_RefusedMarkupGoesOutAsText(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("**bold** decision")
+	e.newMonth()
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, "decision") && !strings.Contains(c.Body, `"msg_type":"text"`) {
+			return 400, `{"code":230099,"msg":"card content"}`
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+	e.tick()
+	c := e.srv.take()
+	if last := c[len(c)-1]; !strings.Contains(last.text(), "decision") || !strings.Contains(last.Body, `"msg_type":"text"`) || e.waiting()+len(e.u.outbox.Rejected) != 0 {
+		t.Errorf("calls %v, waiting %d, rejected %d", c, e.waiting(), len(e.u.outbox.Rejected))
+	}
+}
+
+// Failures that say nothing about the messages keep all of them queued:
+// a chat that takes nothing, a rate limit, a server error.
+func TestAPIOutbox_OtherFailuresSetNothingAside(t *testing.T) {
+	for _, c := range []struct {
+		status, code, calls int
+	}{{400, 230002, 2}, {400, 99991400, 1}, {200, 99991400, 1}, {429, 11232, 1}, {400, 230020, 1}, {500, 230028, 1}} {
+		e := newQuotaEnv(t, nil)
+		e.srv.usedUp()
+		e.mustHold("a")
+		e.mustHold("b")
+		e.newMonth()
+		e.srv.setRespond(func(apiCall) (int, string) { return c.status, fmt.Sprintf(`{"code":%d,"msg":"x"}`, c.code) })
+		e.tick()
+		e.tick()
+		if n := len(e.srv.take()); n != c.calls || e.waiting() != 2 || len(e.u.outbox.Rejected) != 0 || e.u.state.ExhaustedMonth != "" {
+			t.Errorf("%d/%d: %d calls (want %d), waiting %d, rejected %d, exhausted %q", c.status, c.code, n, c.calls, e.waiting(), len(e.u.outbox.Rejected), e.u.state.ExhaustedMonth)
+		}
+	}
+}
+
+// The quota runs out again halfway: what was not sent stays queued.
+func TestAPIOutbox_InterruptedPartsKeepTheRest(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	for _, s := range []string{"one", "POISON", "three", "four"} {
+		e.mustHold(s)
+	}
+	e.newMonth()
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		switch {
+		case strings.Contains(c.Body, "three"):
+			if strings.Contains(c.Body, "POISON") {
+				return 400, auditRefusal
+			}
+			return 400, quotaUsedUpBody
+		case strings.Contains(c.Body, "POISON"):
+			return 400, auditRefusal
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+	e.tick()
+	var left []string
+	for _, m := range e.u.outbox.Entries {
+		left = append(left, m.Text)
+	}
+	if !slices.Equal(left, []string{"three", "four"}) || len(e.u.outbox.Rejected) != 1 {
+		t.Errorf("queued %q, rejected %d", left, len(e.u.outbox.Rejected))
+	}
+}
+
+// The quota is back in the middle of the month and the resend is the probe:
+// a refused message must not make it look as if the quota were still used up.
+func TestAPIOutbox_RefusedResendAsProbeStillEndsOutage(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("decision")
+	e.mustHold("POISON")
+	e.backInService()
+	e.refuse("POISON")
+	e.tick()
+	if got := arrived(e.srv.take(), "POISON"); !strings.Contains(got, "decision") || e.u.state.ExhaustedMonth != "" || e.waiting() != 0 {
+		t.Errorf("arrived %q, exhausted %q, waiting %d", got, e.u.state.ExhaustedMonth, e.waiting())
+	}
+}
+
+// A message sent into the chat rather than as a reply is held as well.
+func TestAPIOutbox_NewMessageIsHeld(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	rc := replyContext{chatID: "oc_a", sessionKey: "feishu:oc_a:ou_u"}
+	if err := e.p.Send(context.Background(), rc, "scheduled report"); !errors.Is(err, core.ErrMessageHeld) || e.waiting() != 1 {
+		t.Errorf("error %v, waiting %d", err, e.waiting())
 	}
 }

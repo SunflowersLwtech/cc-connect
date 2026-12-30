@@ -77,6 +77,7 @@ var apiQuotaZone = time.FixedZone("UTC+8", 8*60*60)
 const (
 	defaultProbeInterval  = 6 * time.Hour
 	probeRetryDelay       = 5 * time.Minute // after a probe that got no clear answer
+	probeTimeout          = 2 * time.Minute // a probe without an answer no longer holds up the next one
 	usageTickInterval     = 30 * time.Second
 	alertTimeout          = 30 * time.Second
 	alertRetryDelay       = 10 * time.Minute
@@ -256,7 +257,7 @@ type apiUsage struct {
 	mu         sync.Mutex
 	cfg        apiUsageConfig
 	state      apiUsageState
-	probing    bool // a probe is in flight
+	probeStart time.Time // of the probe in flight, zero when there is none
 	outbox     apiOutbox
 	nextAlert  time.Time            // after a failed alert
 	flushRetry map[string]time.Time // per outbox target, after a failed resend
@@ -448,7 +449,10 @@ func (u *apiUsage) recovered(why string) {
 // quota is back. A next probe further away than the interval means the clock
 // was changed. u.mu must be held.
 func (u *apiUsage) probeDue(now time.Time) bool {
-	return !u.probing && (!now.Before(u.state.NextProbe) || u.state.NextProbe.Sub(now) > u.cfg.probeInterval)
+	if inFlight := now.Sub(u.probeStart); !u.probeStart.IsZero() && inFlight >= 0 && inFlight < probeTimeout {
+		return false
+	}
+	return (!now.Before(u.state.NextProbe) || u.state.NextProbe.Sub(now) > u.cfg.probeInterval)
 }
 
 // admit decides whether a counted call may be made. During an outage one call
@@ -462,7 +466,7 @@ func (u *apiUsage) admit(now time.Time) (ok, probe bool) {
 	if !u.probeDue(now) {
 		return false, false
 	}
-	u.probing = true
+	u.probeStart = now
 	return true, true
 }
 
@@ -474,7 +478,7 @@ func (u *apiUsage) callSucceeded(api string, start time.Time, probe bool) {
 	rec.Total++
 	rec.APIs[api]++
 	if probe {
-		u.probing = false
+		u.probeStart = time.Time{}
 		if u.state.ExhaustedMonth != "" {
 			u.recovered("probe succeeded")
 		}
@@ -487,7 +491,7 @@ func (u *apiUsage) callSucceeded(api string, start time.Time, probe bool) {
 func (u *apiUsage) callRefused(start time.Time, probe bool) {
 	u.mu.Lock()
 	if probe {
-		u.probing = false
+		u.probeStart = time.Time{}
 	}
 	now := u.now()
 	if monthOf(start) != monthOf(now) {
@@ -510,10 +514,19 @@ func (u *apiUsage) callRefused(start time.Time, probe bool) {
 // nothing about the quota.
 func (u *apiUsage) probeUnclear() {
 	u.mu.Lock()
-	u.probing = false
+	u.probeStart = time.Time{}
 	u.state.NextProbe = u.now().Add(min(probeRetryDelay, u.cfg.probeInterval))
 	u.mu.Unlock()
 	u.saveState()
+}
+
+// allowProbe makes the next call during an outage a probe.
+func (u *apiUsage) allowProbe() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if now := u.now(); u.exhausted(now) {
+		u.state.NextProbe = now
+	}
 }
 
 func (u *apiUsage) botOpenID(appID string) string {
@@ -699,8 +712,9 @@ func (u *apiUsage) tick(ctx context.Context) {
 	u.flushOutbox(ctx)
 }
 
-// sendAlerts announces a threshold passed this month (the highest one, once)
-// and an outage: when it starts, and again when more messages are waiting. An
+// sendAlerts announces a threshold passed this month (the highest one, once),
+// an outage (when it starts, and again when more messages are waiting), and
+// held messages that Feishu refused to take. An
 // alert counts as sent only when the command succeeded; otherwise it is tried
 // again later. Alerts carry numbers only, never message content.
 func (u *apiUsage) sendAlerts(ctx context.Context) {
@@ -746,6 +760,13 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			sent:  func() { rec.Alerted = passed },
 		})
 	}
+	if n := u.outbox.Unreported; n > 0 {
+		due = append(due, alert{
+			title: i18n().Tf(core.MsgAPIUsageRejectedTitle, u.cfg.name),
+			body:  i18n().Tf(core.MsgAPIUsageRejectedBody, n),
+			sent:  func() { u.outbox.Unreported -= n },
+		})
+	}
 	name := u.cfg.name
 	command := slices.Clone(u.cfg.alertCommand)
 	u.mu.Unlock()
@@ -770,9 +791,14 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			}
 		}
 		u.mu.Lock()
+		unreported := u.outbox.Unreported
 		a.sent()
+		outboxChanged := u.outbox.Unreported != unreported
 		u.mu.Unlock()
 		u.saveState()
+		if outboxChanged {
+			u.saveOutbox()
+		}
 	}
 }
 

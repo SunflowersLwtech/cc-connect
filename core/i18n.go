@@ -228,6 +228,9 @@ const (
 	MsgAPIUsageHeldHeader        MsgKey = "api_usage_held_header"
 	MsgAPIUsageHeldDropped       MsgKey = "api_usage_held_dropped"
 	MsgAPIUsageHeldAttachment    MsgKey = "api_usage_held_attachment"
+	MsgAPIUsageHeldInParts       MsgKey = "api_usage_held_in_parts"
+	MsgAPIUsageRejectedTitle     MsgKey = "api_usage_rejected_title"
+	MsgAPIUsageRejectedBody      MsgKey = "api_usage_rejected_body"
 	MsgPermissionPrompt          MsgKey = "permission_prompt"
 	MsgPermissionAllowed         MsgKey = "permission_allowed"
 	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
@@ -980,6 +983,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 待發檔案已滿，最早的 %d 則沒有保留。",
 		LangJapanese:           "⚠️ 保留キューが満杯のため、古い %d 件は破棄されました。",
 		LangSpanish:            "⚠️ Se descartaron %d mensajes antiguos porque la cola estaba llena.",
+	},
+	MsgAPIUsageHeldInParts: {
+		LangEnglish:            "📬 %d messages were held while the API quota was used up. They could not be sent as one message, so they follow in parts:",
+		LangChinese:            "📬 接口额度用完期间攒下 %d 条消息，合成一条发不出去，下面分开发：",
+		LangTraditionalChinese: "📬 介面額度用完期間累積 %d 則訊息，合成一則發不出去，下面分開發：",
+		LangJapanese:           "📬 API の上限中に保留したメッセージ %d 件。1 件にまとめて送信できなかったため、分けて送ります:",
+		LangSpanish:            "📬 %d mensajes retenidos mientras la cuota de la API estaba agotada. No se pudieron enviar en uno solo; siguen por partes:",
+	},
+	MsgAPIUsageRejectedTitle: {
+		LangEnglish:            "%s refused held messages",
+		LangChinese:            "%s 拒收了代存的消息",
+		LangTraditionalChinese: "%s 拒收了代存的訊息",
+		LangJapanese:           "%s が保留メッセージを拒否しました",
+		LangSpanish:            "%s rechazó mensajes retenidos",
+	},
+	MsgAPIUsageRejectedBody: {
+		LangEnglish:            "⚠️ %d messages could not be delivered: the platform refused their content. They are kept in the outbox file for 30 days.",
+		LangChinese:            "⚠️ 有 %d 条消息因内容被平台拒收，没有送达，在待发文件里保留 30 天。",
+		LangTraditionalChinese: "⚠️ 有 %d 則訊息因內容被平台拒收，沒有送達，在待發檔案裡保留 30 天。",
+		LangJapanese:           "⚠️ %d 件のメッセージは内容を理由に拒否され、届いていません。保留ファイルに 30 日間残ります。",
+		LangSpanish:            "⚠️ %d mensajes no se entregaron: la plataforma rechazó su contenido. Se guardan 30 días en el archivo de pendientes.",
 	},
 	MsgAPIUsageHeldAttachment: {
 		LangEnglish:            "📎 Attachment not sent, please send it again: %s",

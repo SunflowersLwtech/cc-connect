@@ -520,6 +520,42 @@ func TestAPIUsage_OnlyOneProbeAtATime(t *testing.T) {
 	}
 }
 
+// A probe that is never answered does not stand in the way of the next one.
+func TestAPIUsage_UnansweredProbeIsGivenUp(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("a")
+	e.clock = e.clock.Add(defaultProbeInterval)
+	if ok, probe := e.u.admit(e.clock); !ok || !probe {
+		t.Fatal("no probe after the interval")
+	}
+	e.srv.setRespond(nil)
+	e.srv.take()
+	e.clock = e.clock.Add(probeTimeout - time.Second)
+	e.mustHold("b")
+	if n := len(e.srv.take()); n != 0 {
+		t.Fatalf("%d calls while the probe may still be answered", n)
+	}
+	e.clock = e.clock.Add(time.Second)
+	e.mustReply("c")
+}
+
+// The client that repeats a call with a fresh token counts too.
+func TestAPIUsage_ReplayClientCounts(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	n := 0
+	e.srv.setRespond(func(apiCall) (int, string) {
+		if n++; n == 1 {
+			return 200, `{"code":99991663,"msg":"Invalid access token for authorization"}`
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+	e.mustReply("x")
+	if calls := len(e.srv.take()); calls < 2 || int64(calls) != e.total() {
+		t.Errorf("%d calls made, %d counted", calls, e.total())
+	}
+}
+
 // A probe that fails for another reason proves nothing either way.
 func TestAPIUsage_UnclearProbe(t *testing.T) {
 	e := newQuotaEnv(t, nil)
