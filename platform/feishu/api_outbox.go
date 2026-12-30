@@ -32,8 +32,10 @@ import (
 // The file is bounded by outbox_max_items and outbox_max_bytes. When it is
 // full the oldest messages are dropped, and the resend says how many.
 // Attachments are not stored, only a line naming them. If the process dies
-// between a resend and the save after it, Feishu drops the repeated message as
-// long as that happens within an hour.
+// between a resend and the save after it, or the response is lost, the message
+// is sent again. Feishu drops the repetition if the same messages go out
+// together again within an hour; otherwise they arrive twice, which is better
+// than not at all.
 
 const (
 	// A card or post may have 30 KB per request, a text message 150 KB.
@@ -140,13 +142,14 @@ func (o *apiOutbox) add(m *heldMessage, maxItems, maxBytes int) (dropped int) {
 	o.Entries = append(o.Entries, m)
 	o.bytes += m.measure()
 	full := func() bool { return len(o.Entries)+len(o.Rejected) > maxItems || o.bytes > maxBytes }
-	o.Rejected = slices.DeleteFunc(o.Rejected, func(m *heldMessage) bool {
-		if !m.Reported || !full() {
-			return false
+	for i := 0; i < len(o.Rejected) && full(); {
+		if !o.Rejected[i].Reported {
+			i++
+			continue
 		}
-		o.bytes -= m.size
-		return true
-	})
+		o.bytes -= o.Rejected[i].size
+		o.Rejected = slices.Delete(o.Rejected, i, i+1)
+	}
 	for len(o.Entries) > 1 && full() {
 		old := o.Entries[0]
 		o.Entries = o.Entries[1:]
@@ -306,8 +309,8 @@ type heldBatch struct {
 }
 
 // uuid is the dedup key of the resend. It follows from the messages, so a
-// resend repeated within an hour (its response was lost, or the process died
-// before it could save) does not post them twice.
+// resend of the same messages repeated within an hour (its response was lost,
+// or the process died before it could save) does not post them twice.
 func (b *heldBatch) uuid() string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%s|%t|%d", b.about, b.plain, b.dropped)
@@ -387,15 +390,26 @@ func (u *apiUsage) batchSent(key string, b *heldBatch) {
 		kept = append(kept, m)
 	}
 	u.outbox.Entries = kept
+	u.dropsTold(key, b.dropped)
+	u.flushed(key)
+	u.mu.Unlock()
+	u.saveOutbox()
+}
+
+// dropsTold takes n dropped messages, which the chat now knows about, off the
+// count. u.mu must be held.
+func (u *apiUsage) dropsTold(key string, n int) {
 	if d := u.outbox.Dropped[key]; d != nil {
-		if d.Count -= b.dropped; d.Count <= 0 {
+		if d.Count -= n; d.Count <= 0 {
 			delete(u.outbox.Dropped, key)
 		}
 	}
+}
+
+// flushed resets the retry delay of a target. u.mu must be held.
+func (u *apiUsage) flushed(key string) {
 	delete(u.flushRetry, key)
 	delete(u.flushDelay, key)
-	u.mu.Unlock()
-	u.saveOutbox()
 }
 
 // setAside moves a message Feishu refuses to take out of the queue.
@@ -453,15 +467,18 @@ func newAPIRejection(resp *larkcore.ApiResp, code int, text string) error {
 
 // rejectionCode returns the code of an error that sending the same request
 // again will not cure. Codes from 99990000 up come from the gateway (token,
-// permission, rate, quota) and the listed ones are rate limits: they say
-// nothing about the message.
+// permission, rate, quota). The listed ones are rate limits, "the message is
+// being sent" and internal errors. None of them says anything about the
+// message.
 func rejectionCode(err error) (int, bool) {
 	var r *apiRejection
 	if !errors.As(err, &r) || r.status >= 500 || r.status == http.StatusTooManyRequests || r.code >= 99990000 {
 		return 0, false
 	}
 	switch r.code {
-	case 230020, 11232, 11233, 11247:
+	case 230020, 11232, 11233, 11247, // rate limits
+		230049,           // still being sent
+		1500, 2200, 5000: // internal
 		return 0, false
 	}
 	return r.code, true
@@ -536,6 +553,9 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 					break
 				}
 				if apart {
+					u.mu.Lock()
+					u.flushed(key)
+					u.mu.Unlock()
 					continue // each part was taken off the queue by itself
 				}
 				u.batchSent(key, b)
@@ -562,7 +582,12 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 	if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: notice, about: "in parts", dropped: b.dropped, entries: b.entries}); err != nil {
 		return err
 	}
-	u.batchSent(key, &heldBatch{dropped: b.dropped})
+	// The notice is no progress: the retry delay stays, or a part that keeps
+	// failing would bring the notice again every flushRetryInitial.
+	u.mu.Lock()
+	u.dropsTold(key, b.dropped)
+	u.mu.Unlock()
+	u.saveOutbox()
 
 	pause := func() {
 		select {

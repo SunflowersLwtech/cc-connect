@@ -354,7 +354,8 @@ func TestAPIOutbox_OnlyMessageRefused(t *testing.T) {
 	e.newMonth()
 	e.refuse("POISON")
 	e.tick()
-	if e.waiting() != 0 || len(e.u.outbox.Rejected) != 1 {
+	e.restart() // it was saved, and counts towards the size of the file
+	if e.waiting() != 0 || len(e.u.outbox.Rejected) != 1 || e.u.outbox.bytes < len("POISON") {
 		t.Errorf("waiting %d, rejected %d", e.waiting(), len(e.u.outbox.Rejected))
 	}
 }
@@ -383,7 +384,8 @@ func TestAPIOutbox_RefusedMarkupGoesOutAsText(t *testing.T) {
 func TestAPIOutbox_OtherFailuresSetNothingAside(t *testing.T) {
 	for _, c := range []struct {
 		status, code, calls int
-	}{{400, 230002, 2}, {400, 99991400, 1}, {200, 99991400, 1}, {429, 11232, 1}, {400, 230020, 1}, {500, 230028, 1}} {
+	}{{400, 230002, 2}, {400, 99991400, 1}, {200, 99991400, 1}, {429, 11232, 1}, {400, 230020, 1}, {500, 230028, 1},
+		{400, 230049, 1}, {200, 230049, 1}, {200, 1500, 1}, {200, 2200, 1}, {200, 5000, 1}} {
 		e := newQuotaEnv(t, nil)
 		e.srv.usedUp()
 		e.mustHold("a")
@@ -626,5 +628,116 @@ func TestAPIOutbox_WithoutHold(t *testing.T) {
 	e.backInService()
 	if err := e.p.Reply(ctx, quotaChat, "is it back?"); err != nil {
 		t.Errorf("after the quota came back: %v", err)
+	}
+}
+
+// The notice goes through, a part keeps failing for another reason: the retry
+// delay must still grow, or the bot spends the quota on notices.
+func TestAPIOutbox_FailingPartIsRetriedLessAndLess(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("STUCK")
+	e.mustHold("POISON")
+	e.newMonth()
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		switch {
+		case strings.Contains(c.Body, "POISON"):
+			return 400, auditRefusal
+		case strings.Contains(c.Body, "STUCK"):
+			return 500, `{"code":1,"msg":"internal"}`
+		}
+		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+	})
+	for range 10 * 24 * 6 { // 10 days
+		e.tick()
+		e.clock = e.clock.Add(10 * time.Minute)
+	}
+	if n := len(e.srv.take()); n > 150 || n < 30 || e.waiting() != 2 {
+		t.Errorf("%d calls in 10 days, waiting %d", n, e.waiting())
+	}
+}
+
+// Once all messages are dealt with, the next failure starts at the first
+// delay again, also when every one of them was refused.
+func TestAPIOutbox_DelayStartsOverAfterRefusals(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("POISON")
+	e.newMonth()
+	e.srv.setRespond(func(apiCall) (int, string) { return 500, `{"code":1,"msg":"internal"}` })
+	e.tick()
+	e.clock = e.clock.Add(flushRetryInitial)
+	e.refuse("POISON")
+	e.tick()
+	if len(e.u.outbox.Rejected) != 1 || len(e.u.flushDelay) != 0 || len(e.u.flushRetry) != 0 {
+		t.Errorf("rejected %d, delays %v, retries %v", len(e.u.outbox.Rejected), e.u.flushDelay, e.u.flushRetry)
+	}
+}
+
+// Replies in a thread are split and deduplicated like messages in a chat.
+func TestAPIOutbox_RefusedInThread(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.p.threadIsolation = true
+	e.srv.usedUp()
+	for i, text := range []string{"decision", "POISON"} {
+		rc := replyContext{messageID: fmt.Sprintf("om_t%d", i), chatID: "oc_a", sessionKey: "feishu:oc_a:root:om_root"}
+		if err := e.p.Reply(context.Background(), rc, text); !errors.Is(err, core.ErrMessageHeld) {
+			t.Fatal(err)
+		}
+	}
+	e.newMonth()
+	saved, err := os.ReadFile(e.u.cfg.outboxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.refuse("POISON")
+	e.tick()
+	first := e.srv.take()
+	if got := arrived(first, "POISON"); !strings.Contains(got, "decision") || len(e.u.outbox.Rejected) != 1 {
+		t.Fatalf("arrived %q, rejected %d", got, len(e.u.outbox.Rejected))
+	}
+	if err := os.WriteFile(e.u.cfg.outboxPath, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.restart()
+	e.p.threadIsolation = true
+	e.tick()
+	second := e.srv.take()
+	if len(first) != len(second) {
+		t.Fatalf("%d calls, then %d", len(first), len(second))
+	}
+	for i := range first {
+		if !strings.HasSuffix(first[i].Path, "/reply") || uuidOf(first[i]) != uuidOf(second[i]) {
+			t.Errorf("call %d: %s, uuid %q then %q", i, first[i].Path, uuidOf(first[i]), uuidOf(second[i]))
+		}
+	}
+}
+
+// The notice also reports dropped messages, once.
+func TestAPIOutbox_NoticeReportsDrops(t *testing.T) {
+	e := newQuotaEnv(t, map[string]any{"outbox_max_items": int64(2)})
+	e.srv.usedUp()
+	for _, s := range []string{"a", "b", "POISON"} {
+		e.mustHold(s)
+	}
+	e.newMonth()
+	e.refuse("POISON")
+	e.tick()
+	e.tick()
+	if got := arrived(e.srv.take(), "POISON"); strings.Count(got, "1 older messages were dropped") != 1 || len(e.u.outbox.Dropped) != 0 {
+		t.Errorf("arrived %q, still counted %v", got, e.u.outbox.Dropped)
+	}
+}
+
+// Only as many reported refusals make room as needed, the oldest first.
+func TestAPIOutbox_EvictsNoMoreRefusalsThanNeeded(t *testing.T) {
+	var o apiOutbox
+	for i := range 5 {
+		o.Rejected = append(o.Rejected, &heldMessage{ID: fmt.Sprint(i), Reported: true})
+	}
+	o.measure()
+	o.add(&heldMessage{ID: "new"}, 5, 1<<20)
+	if len(o.Rejected) != 4 || o.Rejected[0].ID != "1" || len(o.Entries) != 1 {
+		t.Errorf("%d refusals left, %d waiting", len(o.Rejected), len(o.Entries))
 	}
 }
