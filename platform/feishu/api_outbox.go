@@ -2,6 +2,8 @@ package feishu
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +32,8 @@ import (
 // The file is bounded by outbox_max_items and outbox_max_bytes. When it is
 // full the oldest messages are dropped, and the resend says how many.
 // Attachments are not stored, only a line naming them. If the process dies
-// between a resend and the save after it, that message is sent twice.
+// between a resend and the save after it, Feishu drops the repeated message as
+// long as that happens within an hour.
 
 const (
 	// A card or post may have 30 KB per request, a text message 150 KB.
@@ -83,6 +86,8 @@ type heldMessage struct {
 	Text   string     `json:"text"`
 	// Code is Feishu's error code, for a rejected message.
 	Code int `json:"code,omitempty"`
+	// Reported is set once the alert command knows of a rejected message.
+	Reported bool `json:"reported,omitempty"`
 
 	size int
 }
@@ -96,10 +101,14 @@ type droppedMessages struct {
 type apiOutbox struct {
 	Entries []*heldMessage              `json:"entries"`
 	Dropped map[string]*droppedMessages `json:"dropped,omitempty"` // by target key
-	// Rejected are messages Feishu refused to take; Unreported is how many of
-	// them the alert command has not been told about.
-	Rejected   []*heldMessage `json:"rejected,omitempty"`
-	Unreported int            `json:"rejected_unreported,omitempty"`
+	// Rejected are messages Feishu refused to take.
+	Rejected []*heldMessage `json:"rejected,omitempty"`
+
+	// FullAlerted is set after the "nearly full" alert, until there is room
+	// again. DropsUnreported counts dropped messages since DropAlertAt.
+	FullAlerted     bool      `json:"full_alerted,omitempty"`
+	DropsUnreported int       `json:"drops_unreported,omitempty"`
+	DropAlertAt     time.Time `json:"drop_alert_at,omitzero"`
 
 	bytes int
 }
@@ -120,16 +129,25 @@ func (o *apiOutbox) measure() {
 	}
 }
 
+// percentFull is how much of the larger-used limit is taken.
+func (o *apiOutbox) percentFull(maxItems, maxBytes int) int {
+	return max((len(o.Entries)+len(o.Rejected))*100/maxItems, o.bytes*100/maxBytes)
+}
+
 // add appends a message and drops the oldest ones beyond the limits, rejected
-// ones (already reported) first. It returns how many waiting ones it dropped.
+// ones that were reported first. It returns how many waiting ones it dropped.
 func (o *apiOutbox) add(m *heldMessage, maxItems, maxBytes int) (dropped int) {
 	o.Entries = append(o.Entries, m)
 	o.bytes += m.measure()
-	for len(o.Rejected) > 0 && (len(o.Entries)+len(o.Rejected) > maxItems || o.bytes > maxBytes) {
-		o.bytes -= o.Rejected[0].size
-		o.Rejected = o.Rejected[1:]
-	}
-	for len(o.Entries) > 1 && (len(o.Entries) > maxItems || o.bytes > maxBytes) {
+	full := func() bool { return len(o.Entries)+len(o.Rejected) > maxItems || o.bytes > maxBytes }
+	o.Rejected = slices.DeleteFunc(o.Rejected, func(m *heldMessage) bool {
+		if !m.Reported || !full() {
+			return false
+		}
+		o.bytes -= m.size
+		return true
+	})
+	for len(o.Entries) > 1 && full() {
 		old := o.Entries[0]
 		o.Entries = o.Entries[1:]
 		o.bytes -= old.size
@@ -144,6 +162,7 @@ func (o *apiOutbox) add(m *heldMessage, maxItems, maxBytes int) (dropped int) {
 		d.Count++
 		dropped++
 	}
+	o.DropsUnreported += dropped
 	return dropped
 }
 
@@ -277,7 +296,20 @@ type heldBatch struct {
 	entries []*heldMessage
 	dropped int
 	content string
-	plain   bool // send as plain text
+	plain   bool   // send as plain text
+	about   string // for a notice: what it is, to tell its uuid from others
+}
+
+// uuid is the dedup key of the resend. It follows from the messages, so a
+// resend repeated within an hour (its response was lost, or the process died
+// before it could save) does not post them twice.
+func (b *heldBatch) uuid() string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s|%t|%d", b.about, b.plain, b.dropped)
+	for _, m := range b.entries {
+		_, _ = fmt.Fprintf(h, "|%s", m.ID)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:40]
 }
 
 // composeHeld writes messages one below the other, each with its time.
@@ -374,7 +406,6 @@ func (u *apiUsage) setAside(m *heldMessage, code int) {
 	m.Code = code
 	u.outbox.bytes += m.measure()
 	u.outbox.Rejected = append(u.outbox.Rejected, m)
-	u.outbox.Unreported++
 	name := u.cfg.name
 	u.mu.Unlock()
 	slog.Error(name+": Feishu refuses a held message; set aside in the outbox file", "id", m.ID, "code", code, "content_len", len(m.Text))
@@ -465,6 +496,11 @@ func (u *apiUsage) dueTargets(appID string) []string {
 // hold up the others.
 func (u *apiUsage) flushOutbox(ctx context.Context) {
 	u.expireRejected()
+	u.mu.Lock()
+	if u.outbox.FullAlerted && u.outbox.percentFull(u.cfg.outboxMaxItems, u.cfg.outboxMaxBytes) < outboxNearlyFull/2 {
+		u.outbox.FullAlerted = false // saved with the next change
+	}
+	u.mu.Unlock()
 	u.runMu.Lock()
 	platforms := append([]*Platform(nil), u.platforms...)
 	u.runMu.Unlock()
@@ -518,7 +554,7 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 	// The refused message may have been the probe of an outage, which left it
 	// open whether the quota is back. The notice settles that.
 	u.allowProbe()
-	if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: notice}); err != nil {
+	if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: notice, about: "in parts", dropped: b.dropped, entries: b.entries}); err != nil {
 		return err
 	}
 	u.batchSent(key, &heldBatch{dropped: b.dropped})
@@ -570,7 +606,7 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 	}
 	if rejected > 0 {
 		pause()
-		if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: i18n.Tf(core.MsgAPIUsageRejectedBody, rejected)}); err != nil {
+		if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: i18n.Tf(core.MsgAPIUsageRejectedBody, rejected), about: "refused", entries: b.entries}); err != nil {
 			slog.Error(p.tag()+": could not tell the chat about refused messages", "messages", rejected, "error", err)
 		}
 	}
@@ -580,6 +616,7 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 func (p *Platform) sendHeld(ctx context.Context, b *heldBatch) error {
 	ctx, cancel := context.WithTimeout(ctx, resendTimeout)
 	defer cancel()
+	ctx = withMessageUUID(ctx, b.uuid())
 	content := p.resolveMentionsInContent(ctx, b.target.ChatID, b.content)
 	msgType, body := buildReplyContent(content)
 	if b.plain {

@@ -74,6 +74,21 @@ func (p *Platform) withAttemptRetry(ctx context.Context, operation string, fn fu
 	})
 }
 
+type messageUUIDKey struct{}
+
+// withMessageUUID fixes the dedup key of the message sent with ctx.
+func withMessageUUID(ctx context.Context, uuid string) context.Context {
+	return context.WithValue(ctx, messageUUIDKey{}, uuid)
+}
+
+// messageUUID is the dedup key fixed in ctx, or a new one.
+func messageUUID(ctx context.Context) string {
+	if uuid, ok := ctx.Value(messageUUIDKey{}).(string); ok {
+		return uuid
+	}
+	return newMessageUUID()
+}
+
 // newMessageUUID returns the dedup key for one logical message send. Feishu
 // creates at most one message per uuid within an hour, so retrying a request
 // whose response was lost does not post the message twice. Build the request

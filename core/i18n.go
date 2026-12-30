@@ -229,6 +229,10 @@ const (
 	MsgAPIUsageHeldDropped       MsgKey = "api_usage_held_dropped"
 	MsgAPIUsageHeldAttachment    MsgKey = "api_usage_held_attachment"
 	MsgAPIUsageHeldInParts       MsgKey = "api_usage_held_in_parts"
+	MsgAPIUsageNearlyFullTitle   MsgKey = "api_usage_nearly_full_title"
+	MsgAPIUsageNearlyFullBody    MsgKey = "api_usage_nearly_full_body"
+	MsgAPIUsageDroppedTitle      MsgKey = "api_usage_dropped_title"
+	MsgAPIUsageDroppedBody       MsgKey = "api_usage_dropped_body"
 	MsgAPIUsageRejectedTitle     MsgKey = "api_usage_rejected_title"
 	MsgAPIUsageRejectedBody      MsgKey = "api_usage_rejected_body"
 	MsgPermissionPrompt          MsgKey = "permission_prompt"
@@ -990,6 +994,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📬 介面額度用完期間累積 %d 則訊息，合成一則發不出去，下面分開發：",
 		LangJapanese:           "📬 API の上限中に保留したメッセージ %d 件。1 件にまとめて送信できなかったため、分けて送ります:",
 		LangSpanish:            "📬 %d mensajes retenidos mientras la cuota de la API estaba agotada. No se pudieron enviar en uno solo; siguen por partes:",
+	},
+	MsgAPIUsageNearlyFullTitle: {
+		LangEnglish:            "%s: the file of waiting messages is nearly full",
+		LangChinese:            "%s 待发文件快满了",
+		LangTraditionalChinese: "%s 待發檔案快滿了",
+		LangJapanese:           "%s:保留ファイルがもうすぐ満杯です",
+		LangSpanish:            "%s: el archivo de pendientes está casi lleno",
+	},
+	MsgAPIUsageNearlyFullBody: {
+		LangEnglish:            "%d messages waiting, %d%% full. Once it is full the oldest are dropped.",
+		LangChinese:            "有 %d 条待看，已用 %d%%。满了会丢最早的。",
+		LangTraditionalChinese: "有 %d 則待看，已用 %d%%。滿了會丟最早的。",
+		LangJapanese:           "未送信 %d 件、使用率 %d%%。満杯になると古いものから破棄されます。",
+		LangSpanish:            "%d mensajes en espera, %d%% ocupado. Cuando se llene se descartarán los más antiguos.",
+	},
+	MsgAPIUsageDroppedTitle: {
+		LangEnglish:            "%s: waiting messages dropped",
+		LangChinese:            "%s 待发文件满了，丢了消息",
+		LangTraditionalChinese: "%s 待發檔案滿了，丟了訊息",
+		LangJapanese:           "%s:保留メッセージが破棄されました",
+		LangSpanish:            "%s: se descartaron mensajes pendientes",
+	},
+	MsgAPIUsageDroppedBody: {
+		LangEnglish:            "The %d oldest messages were dropped because the file was full.",
+		LangChinese:            "文件满了，最早的 %d 条没有保留。",
+		LangTraditionalChinese: "檔案滿了，最早的 %d 則沒有保留。",
+		LangJapanese:           "ファイルが満杯のため、古い %d 件を破棄しました。",
+		LangSpanish:            "Se descartaron los %d mensajes más antiguos porque el archivo estaba lleno.",
 	},
 	MsgAPIUsageRejectedTitle: {
 		LangEnglish:            "%s refused held messages",

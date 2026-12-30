@@ -531,10 +531,10 @@ func TestAPIUsage_UnansweredProbeIsGivenUp(t *testing.T) {
 	}
 	e.srv.setRespond(nil)
 	e.srv.take()
-	e.clock = e.clock.Add(probeTimeout - time.Second)
+	e.clock = e.clock.Add(probeTimeout + probeRetryDelay - time.Second)
 	e.mustHold("b")
 	if n := len(e.srv.take()); n != 0 {
-		t.Fatalf("%d calls while the probe may still be answered", n)
+		t.Fatalf("%d calls before the next probe is due", n)
 	}
 	e.clock = e.clock.Add(time.Second)
 	e.mustReply("c")
@@ -545,14 +545,15 @@ func TestAPIUsage_ReplayClientCounts(t *testing.T) {
 	e := newQuotaEnv(t, nil)
 	n := 0
 	e.srv.setRespond(func(apiCall) (int, string) {
-		if n++; n == 1 {
+		if n++; n <= 2 {
 			return 200, `{"code":99991663,"msg":"Invalid access token for authorization"}`
 		}
 		return 200, `{"code":0,"data":{"message_id":"om_x"}}`
 	})
 	e.mustReply("x")
-	if calls := len(e.srv.take()); calls < 2 || int64(calls) != e.total() {
-		t.Errorf("%d calls made, %d counted", calls, e.total())
+	calls := e.srv.take()
+	if len(calls) != 3 || int64(len(calls)) != e.total() { // the SDK repeats once by itself, then the replay client
+		t.Errorf("%d calls made, %d counted", len(calls), e.total())
 	}
 }
 

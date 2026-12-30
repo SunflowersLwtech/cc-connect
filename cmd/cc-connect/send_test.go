@@ -348,3 +348,16 @@ func TestBuildSendPayload_JSONRoundTrip(t *testing.T) {
 		t.Fatalf("decoded files = %#v", decoded.Files)
 	}
 }
+
+func TestSendResult(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		ok     bool
+		text   string
+	}{{200, true, "Message sent successfully."}, {202, true, "do not send it again"}, {500, false, "boom"}} {
+		text, ok := sendResult(c.status, []byte("boom\n"))
+		if ok != c.ok || !strings.Contains(text, c.text) {
+			t.Errorf("%d: %q, %v", c.status, text, ok)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -296,7 +297,7 @@ func TestAPIOutbox_RefusedMessageDoesNotBlockTheChat(t *testing.T) {
 	e.restart()
 	e.tick()
 	e.tick()
-	want := []string{"notify", "feishu refused held messages", "⚠️ 1 messages could not be delivered: the platform refused their content. They are kept in the outbox file for 30 days."}
+	want := []string{"notify", "feishu refused held messages", "⚠️ 1 messages could not be delivered: the platform refused their content. They are kept in the outbox file for 30 days.\noc_a, 03-15 12:00, code 230028"}
 	if a := e.takeAlerts(); len(a) != 1 || !slices.Equal(a[0], want) {
 		t.Errorf("alerts = %q, want one %q", a, want)
 	}
@@ -446,5 +447,115 @@ func TestAPIOutbox_NewMessageIsHeld(t *testing.T) {
 	rc := replyContext{chatID: "oc_a", sessionKey: "feishu:oc_a:ou_u"}
 	if err := e.p.Send(context.Background(), rc, "scheduled report"); !errors.Is(err, core.ErrMessageHeld) || e.waiting() != 1 {
 		t.Errorf("error %v, waiting %d", err, e.waiting())
+	}
+}
+
+func uuidOf(c apiCall) string {
+	var req struct{ UUID string }
+	_ = json.Unmarshal([]byte(c.Body), &req)
+	return req.UUID
+}
+
+// The process dies in the middle of the parts, before it could save. The new
+// one sends the same parts under the same dedup keys, in the same order.
+func TestAPIOutbox_RestartDuringPartsRepeatsNothing(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	for _, s := range []string{"one", "two", "POISON", "four"} {
+		e.mustHold(s)
+	}
+	e.newMonth()
+	saved, err := os.ReadFile(e.u.cfg.outboxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.refuse("POISON")
+	e.tick()
+	first := e.srv.take()
+	if err := os.WriteFile(e.u.cfg.outboxPath, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.restart()
+	e.clock = e.clock.Add(time.Minute)
+	e.tick()
+	second := e.srv.take()
+	if len(first) != len(second) {
+		t.Fatalf("%d calls, then %d", len(first), len(second))
+	}
+	seen := map[string]bool{}
+	for i := range first {
+		id := uuidOf(first[i])
+		if id == "" || len(id) > 50 || id != uuidOf(second[i]) || seen[id] {
+			t.Errorf("call %d: uuid %q, then %q", i, id, uuidOf(second[i]))
+		}
+		seen[id] = true
+	}
+	got := arrived(first, "POISON")
+	if a, b := strings.Index(got, "one"), strings.Index(got, "four"); a < 0 || b < a || strings.Index(got, "two") < a || strings.Index(got, "two") > b {
+		t.Errorf("order: %s", got)
+	}
+}
+
+func TestAPIOutbox_FullnessAlerts(t *testing.T) {
+	e := newQuotaEnv(t, map[string]any{"outbox_max_items": int64(10)})
+	e.srv.usedUp()
+	hold := func(n int) {
+		for range n {
+			e.clock = e.clock.Add(time.Second)
+			e.mustHold("m" + e.clock.Format("150405"))
+		}
+	}
+	bodies := func() (got []string) {
+		e.tick()
+		for _, a := range e.takeAlerts() {
+			got = append(got, a[2])
+		}
+		return got
+	}
+	hold(7)
+	if got := bodies(); len(got) != 1 { // the quota is used up
+		t.Fatalf("at 70%%: %q", got)
+	}
+	hold(1)
+	if got := bodies(); len(got) != 1 || got[0] != "8 messages waiting, 80% full. Once it is full the oldest are dropped." {
+		t.Fatalf("at 80%%: %q", got)
+	}
+	hold(2)
+	if got := bodies(); len(got) != 0 {
+		t.Fatalf("said twice: %q", got)
+	}
+	hold(3)
+	if got := bodies(); len(got) != 1 || got[0] != "The 3 oldest messages were dropped because the file was full." {
+		t.Fatalf("after 3 drops: %q", got)
+	}
+	hold(4)
+	e.restart()
+	if got := bodies(); len(got) != 0 {
+		t.Fatalf("second drop alert too early: %q", got)
+	}
+	e.clock = e.clock.Add(dropAlertInterval)
+	if got := bodies(); len(got) != 1 || got[0] != "The 4 oldest messages were dropped because the file was full." {
+		t.Fatalf("after 4 more: %q", got)
+	}
+	e.newMonth()
+	e.srv.setRespond(nil)
+	e.tick()
+	e.tick()
+	if e.u.outbox.FullAlerted {
+		t.Error("no new warning possible after the file was emptied")
+	}
+}
+
+// A refused message makes room only after it has been reported.
+func TestAPIOutbox_UnreportedRefusalIsNotEvicted(t *testing.T) {
+	var o apiOutbox
+	reported, unreported := &heldMessage{ID: "r", Reported: true}, &heldMessage{ID: "u"}
+	o.Rejected = []*heldMessage{unreported, reported}
+	o.measure()
+	for i := range 3 {
+		o.add(&heldMessage{ID: fmt.Sprint(i)}, 3, 1<<20)
+	}
+	if len(o.Rejected) != 1 || o.Rejected[0] != unreported || len(o.Entries) != 2 || o.DropsUnreported != 1 {
+		t.Errorf("rejected %d, waiting %d, drops %d", len(o.Rejected), len(o.Entries), o.DropsUnreported)
 	}
 }

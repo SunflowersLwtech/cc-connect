@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
@@ -217,11 +219,55 @@ func TestSendToSession_HeldTextStillPassesAttachments(t *testing.T) {
 	if !errors.Is(err, ErrMessageHeld) || p.images != 2 {
 		t.Errorf("error %v, %d images; want held and 2", err, p.images)
 	}
+	// The text is held, an attachment is lost: that is a failure, whatever
+	// comes after it.
+	if err := p2(ErrSendQuotaExhausted, errTestHeld); errors.Is(err, ErrMessageHeld) {
+		t.Errorf("lost attachment reported as held: %v", err)
+	}
 	p.setErr(errTestBroken)
 	p.images = 0
 	err = e.SendToSessionWithAttachments("test:u", "text", []ImageAttachment{{Data: []byte("a")}}, nil, nil, false)
 	if !errors.Is(err, errTestBroken) || p.images != 0 {
 		t.Errorf("other failure: error %v, %d images; want it to stop", err, p.images)
+	}
+}
+
+func p2(errs ...error) error {
+	var parts multiPartSend
+	_ = parts.check(errTestHeld)
+	for _, err := range errs {
+		if err := parts.check(err); err != nil {
+			return err
+		}
+	}
+	return parts.held
+}
+
+// The API answers a held message with 202, so that no caller sends it again;
+// every other failure stays an error.
+func TestHandleSend_HeldIsAccepted(t *testing.T) {
+	for _, c := range []struct {
+		err    error
+		status int
+	}{{nil, http.StatusOK}, {errTestHeld, http.StatusAccepted}, {ErrSendQuotaExhausted, http.StatusInternalServerError}, {errTestBroken, http.StatusInternalServerError}} {
+		p := newDeliveryPlatform(nil)
+		e, agent := newDeliveryEngine(t, p, false)
+		agent.setNextSessionEvents(answer("x"), 0)
+		if err := e.ExecuteTimerJob(&TimerJob{ID: "t", SessionKey: "test:u", Prompt: "go"}); err != nil {
+			t.Fatal(err)
+		}
+		p.setErr(c.err)
+		rec := httptest.NewRecorder()
+		s := &APIServer{engines: map[string]*Engine{"test": e}}
+		s.handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", strings.NewReader(`{"session_key":"test:u","message":"digest"}`)))
+		if rec.Code != c.status || (c.status == http.StatusAccepted) != strings.Contains(rec.Body.String(), `"held"`) {
+			t.Errorf("%v: status %d %s, want %d", c.err, rec.Code, rec.Body, c.status)
+		}
+		rec = httptest.NewRecorder()
+		(&ManagementServer{}).handleProjectSend(rec, httptest.NewRequest(http.MethodPost, "/send", strings.NewReader(`{"session_key":"test:u","message":"digest"}`)), e)
+		if (rec.Code == http.StatusOK) != (c.status < 300) || strings.Contains(rec.Body.String(), "message held") != errors.Is(c.err, ErrMessageHeld) {
+			t.Errorf("management, %v: status %d %s", c.err, rec.Code, rec.Body)
+		}
 	}
 }
 

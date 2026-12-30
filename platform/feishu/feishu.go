@@ -3895,9 +3895,12 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 // replyMessageID is replyMessage that also returns the new message's ID
 // ("" if the API did not report one).
 func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType, content string) (string, error) {
+	reqBody := p.buildReplyMessageReqBody(rc, msgType, content)
+	uuid := messageUUID(ctx)
+	reqBody.Uuid = &uuid
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBody(rc, msgType, content)).
+		Body(reqBody).
 		Build()
 	var id string
 	err := p.withAttemptRetry(ctx, "reply", func(ctx context.Context) error {
@@ -3932,7 +3935,7 @@ func (p *Platform) createMessageID(ctx context.Context, chatID, msgType, content
 			ReceiveId(chatID).
 			MsgType(msgType).
 			Content(content).
-			Uuid(newMessageUUID()).
+			Uuid(messageUUID(ctx)).
 			Build()).
 		Build()
 	var id string

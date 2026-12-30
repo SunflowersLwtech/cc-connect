@@ -77,13 +77,16 @@ func (e *Engine) sendShellJobResult(p Platform, replyCtx, progressHandle any, co
 
 // multiPartSend tracks one external send made of a text and attachments. When
 // the platform is out of quota the remaining parts are still handed to it, so
-// that it can hold or note each of them; held is then the result of the send.
+// that it can hold or note each of them; held is then the result of the send:
+// ErrMessageHeld only when every part it could not send was held.
 type multiPartSend struct{ held error }
 
 // check returns the error that ends the send, if any.
 func (m *multiPartSend) check(err error) error {
 	if errors.Is(err, ErrMessageHeld) || errors.Is(err, ErrSendQuotaExhausted) {
-		m.held = err
+		if m.held == nil || errors.Is(m.held, ErrMessageHeld) {
+			m.held = err
+		}
 		return nil
 	}
 	return err

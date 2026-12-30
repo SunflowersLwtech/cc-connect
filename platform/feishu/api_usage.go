@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,11 +78,14 @@ var apiQuotaZone = time.FixedZone("UTC+8", 8*60*60)
 const (
 	defaultProbeInterval  = 6 * time.Hour
 	probeRetryDelay       = 5 * time.Minute // after a probe that got no clear answer
-	probeTimeout          = 2 * time.Minute // a probe without an answer no longer holds up the next one
+	probeTimeout          = 2 * time.Minute // a probe without an answer by then has failed
 	usageTickInterval     = 30 * time.Second
 	alertTimeout          = 30 * time.Second
 	alertRetryDelay       = 10 * time.Minute
-	usedUpReminder        = 6 * time.Hour // between "N waiting" alerts while N grows
+	usedUpReminder        = 6 * time.Hour    // between "N waiting" alerts while N grows
+	outboxNearlyFull      = 80               // percent
+	dropAlertInterval     = 30 * time.Minute // between "N messages dropped" alerts
+	refusedListed         = 10               // refused messages named in one alert
 	usageMonthsKept       = 12
 	defaultOutboxItems    = 500
 	defaultOutboxBytes    = 2 << 20
@@ -257,7 +261,6 @@ type apiUsage struct {
 	mu         sync.Mutex
 	cfg        apiUsageConfig
 	state      apiUsageState
-	probeStart time.Time // of the probe in flight, zero when there is none
 	outbox     apiOutbox
 	nextAlert  time.Time            // after a failed alert
 	flushRetry map[string]time.Time // per outbox target, after a failed resend
@@ -449,10 +452,7 @@ func (u *apiUsage) recovered(why string) {
 // quota is back. A next probe further away than the interval means the clock
 // was changed. u.mu must be held.
 func (u *apiUsage) probeDue(now time.Time) bool {
-	if inFlight := now.Sub(u.probeStart); !u.probeStart.IsZero() && inFlight >= 0 && inFlight < probeTimeout {
-		return false
-	}
-	return (!now.Before(u.state.NextProbe) || u.state.NextProbe.Sub(now) > u.cfg.probeInterval)
+	return !now.Before(u.state.NextProbe) || u.state.NextProbe.Sub(now) > max(u.cfg.probeInterval, probeTimeout+probeRetryDelay)
 }
 
 // admit decides whether a counted call may be made. During an outage one call
@@ -466,7 +466,9 @@ func (u *apiUsage) admit(now time.Time) (ok, probe bool) {
 	if !u.probeDue(now) {
 		return false, false
 	}
-	u.probeStart = now
+	// Until its outcome sets another time. A probe that is never answered
+	// counts as one without a clear answer.
+	u.state.NextProbe = now.Add(probeTimeout + min(probeRetryDelay, u.cfg.probeInterval))
 	return true, true
 }
 
@@ -477,22 +479,16 @@ func (u *apiUsage) callSucceeded(api string, start time.Time, probe bool) {
 	rec := u.month(monthOf(start))
 	rec.Total++
 	rec.APIs[api]++
-	if probe {
-		u.probeStart = time.Time{}
-		if u.state.ExhaustedMonth != "" {
-			u.recovered("probe succeeded")
-		}
+	if probe && u.state.ExhaustedMonth != "" {
+		u.recovered("probe succeeded")
 	}
 	u.mu.Unlock()
 	u.saveState()
 }
 
 // callRefused records that Feishu refused a call for the quota.
-func (u *apiUsage) callRefused(start time.Time, probe bool) {
+func (u *apiUsage) callRefused(start time.Time) {
 	u.mu.Lock()
-	if probe {
-		u.probeStart = time.Time{}
-	}
 	now := u.now()
 	if monthOf(start) != monthOf(now) {
 		// Refused for a month that has ended meanwhile.
@@ -514,7 +510,6 @@ func (u *apiUsage) callRefused(start time.Time, probe bool) {
 // nothing about the quota.
 func (u *apiUsage) probeUnclear() {
 	u.mu.Lock()
-	u.probeStart = time.Time{}
 	u.state.NextProbe = u.now().Add(min(probeRetryDelay, u.cfg.probeInterval))
 	u.mu.Unlock()
 	u.saveState()
@@ -609,7 +604,7 @@ func (t *apiUsageTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 	case isQuotaExhaustedResponse(req, resp):
 		_ = resp.Body.Close()
-		t.usage.callRefused(start, probe)
+		t.usage.callRefused(start)
 		return nil, errAPIQuotaExhausted
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		t.usage.callSucceeded(api, start, probe)
@@ -713,10 +708,11 @@ func (u *apiUsage) tick(ctx context.Context) {
 }
 
 // sendAlerts announces a threshold passed this month (the highest one, once),
-// an outage (when it starts, and again when more messages are waiting), and
-// held messages that Feishu refused to take. An
+// an outage (when it starts, and again when more messages are waiting), an
+// outbox that is nearly full or has dropped messages, and held messages that
+// Feishu refused to take. An
 // alert counts as sent only when the command succeeded; otherwise it is tried
-// again later. Alerts carry numbers only, never message content.
+// again later. Alerts carry numbers, times and chat IDs, never message content.
 func (u *apiUsage) sendAlerts(ctx context.Context) {
 	now := u.now()
 	i18n := func() *core.I18n { return core.NewI18n(u.cfg.language) }
@@ -729,6 +725,7 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 	type alert struct {
 		title, body string
 		sent        func() // called with u.mu held
+		outbox      bool   // sent changes the outbox file, not the state file
 	}
 	var due []alert
 	if u.exhausted(now) {
@@ -760,11 +757,52 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			sent:  func() { rec.Alerted = passed },
 		})
 	}
-	if n := u.outbox.Unreported; n > 0 {
+	if percent := u.outbox.percentFull(u.cfg.outboxMaxItems, u.cfg.outboxMaxBytes); percent >= outboxNearlyFull && !u.outbox.FullAlerted {
+		due = append(due, alert{
+			title:  i18n().Tf(core.MsgAPIUsageNearlyFullTitle, u.cfg.name),
+			body:   i18n().Tf(core.MsgAPIUsageNearlyFullBody, len(u.outbox.Entries), percent),
+			sent:   func() { u.outbox.FullAlerted = true },
+			outbox: true,
+		})
+	}
+	if n := u.outbox.DropsUnreported; n > 0 && now.Sub(u.outbox.DropAlertAt) >= dropAlertInterval {
+		due = append(due, alert{
+			title: i18n().Tf(core.MsgAPIUsageDroppedTitle, u.cfg.name),
+			body:  i18n().Tf(core.MsgAPIUsageDroppedBody, n),
+			sent: func() {
+				u.outbox.DropsUnreported -= n
+				u.outbox.DropAlertAt = now
+			},
+			outbox: true,
+		})
+	}
+	var refused []*heldMessage
+	for _, m := range u.outbox.Rejected {
+		if !m.Reported {
+			refused = append(refused, m)
+		}
+	}
+	if len(refused) > 0 {
+		lines := []string{i18n().Tf(core.MsgAPIUsageRejectedBody, len(refused))}
+		for i, m := range refused {
+			if i == refusedListed {
+				lines = append(lines, "…")
+				break
+			}
+			chat := cmp.Or(m.Target.ChatID, m.Target.SessionKey, m.Target.ReplyTo)
+			lines = append(lines, fmt.Sprintf("%s, %s, code %d", chat, m.At.In(apiQuotaZone).Format("01-02 15:04"), m.Code))
+		}
 		due = append(due, alert{
 			title: i18n().Tf(core.MsgAPIUsageRejectedTitle, u.cfg.name),
-			body:  i18n().Tf(core.MsgAPIUsageRejectedBody, n),
-			sent:  func() { u.outbox.Unreported -= n },
+			body:  strings.Join(lines, "\n"),
+			sent: func() {
+				for _, m := range refused {
+					u.outbox.bytes -= m.size
+					m.Reported = true
+					u.outbox.bytes += m.measure()
+				}
+			},
+			outbox: true,
 		})
 	}
 	name := u.cfg.name
@@ -791,13 +829,12 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			}
 		}
 		u.mu.Lock()
-		unreported := u.outbox.Unreported
 		a.sent()
-		outboxChanged := u.outbox.Unreported != unreported
 		u.mu.Unlock()
-		u.saveState()
-		if outboxChanged {
+		if a.outbox {
 			u.saveOutbox()
+		} else {
+			u.saveState()
 		}
 	}
 }

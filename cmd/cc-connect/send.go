@@ -58,15 +58,28 @@ func runSend(args []string) {
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", strings.TrimSpace(string(body)))
+	text, ok := sendResult(resp.StatusCode, body)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", text)
 		os.Exit(1)
 	}
-
-	fmt.Println("Message sent successfully.")
+	fmt.Println(text)
 }
 
 var errSendUsage = errors.New("show send usage")
+
+// sendResult is what to print for the server's answer, and whether the send
+// succeeded. A held message counts as sent: it will be delivered without
+// anyone sending it again.
+func sendResult(status int, body []byte) (string, bool) {
+	switch status {
+	case http.StatusOK:
+		return "Message sent successfully.", true
+	case http.StatusAccepted:
+		return "Message held: the platform's API quota is used up. It will be delivered automatically; do not send it again.", true
+	}
+	return strings.TrimSpace(string(body)), false
+}
 
 func parseSendArgs(args []string) (core.SendRequest, string, error) {
 	var req core.SendRequest

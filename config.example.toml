@@ -1145,6 +1145,8 @@ app_secret = "your-feishu-app-secret"
 # outbox_max_items = 500            # Waiting messages kept; beyond either limit the oldest are dropped,
 # outbox_max_bytes = 2097152        # and the resend says how many (minimum 262144 bytes)
 #                                   # 待发文件的条数和字节上限；超出时丢最早的，补发时会写明丢了几条
+#                                   # Alerts: once at 80% full, and with the number of messages dropped.
+#                                   # 用到八成提醒一次；丢了消息会提醒丢了几条
 #                                   # A message Feishu refuses for its content is set aside in the same file ("rejected", 30 days) and reported.
 #                                   # 因内容被飞书拒收的消息单独留在同一文件的 rejected 里（30 天），并会提醒
 # tenant = "second-org"             # Only when projects here use apps of different organizations: a separate count for each
