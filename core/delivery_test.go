@@ -319,3 +319,45 @@ func TestSendShellJobResult_ProgressUpdateFails(t *testing.T) {
 		}
 	}
 }
+
+// strictPlatform holds a message unless the caller forbids it.
+type strictPlatform struct{ *deliveryPlatform }
+
+func (p *strictPlatform) Send(ctx context.Context, _ any, _ string) error {
+	if MayHold(ctx) {
+		return errTestHeld
+	}
+	return ErrSendQuotaExhausted
+}
+
+func (p *strictPlatform) SendFile(ctx context.Context, rctx any, _ FileAttachment) error {
+	return p.Send(ctx, rctx, "")
+}
+
+func TestHandleSend_RequireDelivery(t *testing.T) {
+	p := &strictPlatform{newDeliveryPlatform(nil)}
+	e, agent := newDeliveryEngine(t, p, false)
+	e.SetAttachmentSendEnabled(true)
+	agent.setNextSessionEvents(answer("NO_REPLY"), 0)
+	if err := e.ExecuteTimerJob(&TimerJob{ID: "t", SessionKey: "test:u", Prompt: "go"}); err != nil {
+		t.Fatal(err)
+	}
+	s := &APIServer{engines: map[string]*Engine{"test": e}}
+	for body, want := range map[string]int{
+		`{"session_key":"test:u","message":"x"}`:                                                    http.StatusAccepted,
+		`{"session_key":"test:u","message":"x","require_delivery":true}`:                            http.StatusInternalServerError,
+		`{"session_key":"test:u","files":[{"FileName":"a","Data":"YQ=="}],"require_delivery":true}`: http.StatusInternalServerError,
+		`{"session_key":"test:u","tts_text":"x","require_delivery":true}`:                           http.StatusBadRequest,
+	} {
+		rec := httptest.NewRecorder()
+		s.handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", strings.NewReader(body)))
+		if rec.Code != want {
+			t.Errorf("%s: %d %s, want %d", body, rec.Code, rec.Body, want)
+		}
+	}
+	RegisterAgent(agent.Name(), func(map[string]any) (Agent, error) { return &cujAgent{}, nil })
+	err := e.sendToSessionInWorkDir(WithoutHold(e.ctx), "test:u", "x", nil, nil, t.TempDir(), nil, false)
+	if errors.Is(err, ErrMessageHeld) || !errors.Is(err, ErrSendQuotaExhausted) {
+		t.Errorf("work dir send: %v", err)
+	}
+}

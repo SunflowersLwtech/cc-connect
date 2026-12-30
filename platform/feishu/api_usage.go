@@ -94,9 +94,9 @@ const (
 )
 
 // errAPIQuotaExhausted is the error of a counted call that was refused by
-// Feishu, or not made at all, because the monthly quota is used up. It names
-// the code so that a log search for it finds both.
-var errAPIQuotaExhausted = fmt.Errorf("code=%d: %w", apiQuotaExhaustedCode, core.ErrSendQuotaExhausted)
+// Feishu, or not made at all, because the monthly quota is used up. It has the
+// form of Feishu's own errors, so that a log search for "code=N " finds both.
+var errAPIQuotaExhausted = fmt.Errorf("code=%d msg=%w", apiQuotaExhaustedCode, core.ErrSendQuotaExhausted)
 
 type apiUsageConfig struct {
 	name           string // platform name, for alerts and logs

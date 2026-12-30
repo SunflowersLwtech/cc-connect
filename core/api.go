@@ -60,6 +60,8 @@ type SendRequest struct {
 	Videos     []FileAttachment  `json:"videos,omitempty"`
 	AtUsers    []string          `json:"at_users,omitempty"`
 	AtAll      bool              `json:"at_all,omitempty"`
+	// RequireDelivery: fail instead of letting the platform hold the message.
+	RequireDelivery bool `json:"require_delivery,omitempty"`
 }
 
 // NewAPIServer creates an API server on a Unix socket.
@@ -222,6 +224,11 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.RequireDelivery && (len(req.Audios) > 0 || len(req.Videos) > 0 || strings.TrimSpace(req.TTSText) != "") {
+		http.Error(w, "require_delivery works with text, images and files only", http.StatusBadRequest)
+		return
+	}
+
 	s.mu.RLock()
 	var engine *Engine
 	var ok bool
@@ -254,7 +261,7 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	held := false
 	if req.Message != "" || len(req.Images) > 0 || len(req.Files) > 0 {
-		err := engine.SendToSessionWithOptions(req.SessionKey, req.Message, req.Images, req.Files, SendOptions{WorkDir: workDir, AtUsers: req.AtUsers, AtAll: req.AtAll})
+		err := engine.SendToSessionWithOptions(req.SessionKey, req.Message, req.Images, req.Files, SendOptions{WorkDir: workDir, AtUsers: req.AtUsers, AtAll: req.AtAll, RequireDelivery: req.RequireDelivery})
 		if held = errors.Is(err, ErrMessageHeld); held {
 			err = nil
 		}

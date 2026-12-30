@@ -361,3 +361,16 @@ func TestSendResult(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSendArgs_RequireDelivery(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		args := []string{"-m", "x"}
+		if on {
+			args = append(args, "--require-delivery")
+		}
+		req, _, err := parseSendArgs(args)
+		if err != nil || req.RequireDelivery != on || req.Message != "x" {
+			t.Errorf("%v: %+v, %v", args, req, err)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 )
@@ -16,6 +17,17 @@ var ErrSendQuotaExhausted = errors.New("platform API quota used up")
 // go on with the rest of the reply (the next chunk of a long answer is a
 // message of its own, which the platform has not kept yet).
 var ErrMessageHeld = errors.New("message held for later delivery")
+
+type withoutHoldKey struct{}
+
+// WithoutHold marks a send whose caller has to know whether the message
+// arrived: a platform that cannot deliver it now must not hold it.
+func WithoutHold(ctx context.Context) context.Context {
+	return context.WithValue(ctx, withoutHoldKey{}, true)
+}
+
+// MayHold reports whether a message sent with ctx may be held.
+func MayHold(ctx context.Context) bool { return ctx.Value(withoutHoldKey{}) == nil }
 
 // noteDelivery records err, the result of sending a part of a turn's answer,
 // for the cron or timer run that takes it with takeDeliveryError. It returns

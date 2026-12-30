@@ -200,7 +200,7 @@ func (u *apiUsage) hold(target heldTarget, text string) {
 	if dropped > 0 {
 		slog.Error(name+": outbox full, dropped the oldest messages", "dropped", dropped, "waiting", waiting)
 	}
-	slog.Info(name+": message held until the API quota is back", "content_len", len(text), "waiting", waiting)
+	slog.Info(name+": message held", "waiting", waiting)
 	u.saveOutbox()
 }
 
@@ -236,10 +236,11 @@ func splitHeldText(text string) []string {
 }
 
 // holdOnQuota is applied to the result of sending text. If the quota is used
-// up it keeps the text and returns an error wrapping core.ErrMessageHeld;
+// up it keeps the text and returns an error wrapping core.ErrMessageHeld,
+// unless ctx forbids that (core.WithoutHold);
 // otherwise it returns err unchanged.
-func (p *Platform) holdOnQuota(rctx any, text string, err error) error {
-	if p.usage == nil || !errors.Is(err, core.ErrSendQuotaExhausted) || errors.Is(err, core.ErrMessageHeld) {
+func (p *Platform) holdOnQuota(ctx context.Context, rctx any, text string, err error) error {
+	if p.usage == nil || !errors.Is(err, core.ErrSendQuotaExhausted) || errors.Is(err, core.ErrMessageHeld) || !core.MayHold(ctx) {
 		return err
 	}
 	rc, ok := rctx.(replyContext)
@@ -260,27 +261,31 @@ func (p *Platform) holdOnQuota(rctx any, text string, err error) error {
 		return err
 	}
 	p.usage.hold(target, text)
+	// The user is not getting this message now. Say so for every message, in
+	// the words of a failed send: log watchers look for them and the code, and
+	// core does not log a held message on all of its paths.
+	slog.Error("platform send failed, message held until the API quota is back", "platform", p.tag(), "error", err, "content_len", len(text))
 	return fmt.Errorf("%w: %w", core.ErrMessageHeld, err)
 }
 
 // holdCardOnQuota is holdOnQuota for a card, which is kept as text: its
 // buttons would act on a state that is long gone when it is resent.
-func (p *Platform) holdCardOnQuota(rctx any, card *core.Card, err error) error {
+func (p *Platform) holdCardOnQuota(ctx context.Context, rctx any, card *core.Card, err error) error {
 	if p.usage == nil || card == nil || !errors.Is(err, core.ErrSendQuotaExhausted) {
 		return err
 	}
-	return p.holdOnQuota(rctx, card.RenderText(), err)
+	return p.holdOnQuota(ctx, rctx, card.RenderText(), err)
 }
 
 // noteUnsentAttachment leaves a line in the outbox for an attachment that
 // could not be sent. The attachment itself is not kept, so the error stays
 // what it was.
-func (p *Platform) noteUnsentAttachment(rctx any, name string, size int, err error) error {
+func (p *Platform) noteUnsentAttachment(ctx context.Context, rctx any, name string, size int, err error) error {
 	if p.usage == nil || !errors.Is(err, core.ErrSendQuotaExhausted) {
 		return err
 	}
 	note := p.usage.i18n().Tf(core.MsgAPIUsageHeldAttachment, fmt.Sprintf("%s (%d KB)", name, (size+1023)/1024))
-	_ = p.holdOnQuota(rctx, note, err)
+	_ = p.holdOnQuota(ctx, rctx, note, err)
 	return err
 }
 

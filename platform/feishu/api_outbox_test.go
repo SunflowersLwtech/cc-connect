@@ -1,11 +1,14 @@
 package feishu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -557,5 +560,71 @@ func TestAPIOutbox_UnreportedRefusalIsNotEvicted(t *testing.T) {
 	}
 	if len(o.Rejected) != 1 || o.Rejected[0] != unreported || len(o.Entries) != 2 || o.DropsUnreported != 1 {
 		t.Errorf("rejected %d, waiting %d, drops %d", len(o.Rejected), len(o.Entries), o.DropsUnreported)
+	}
+}
+
+// captureLog returns what is logged while the test runs, as the program
+// writes it.
+func captureLog(t *testing.T) *bytes.Buffer {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+// Every held message leaves an error line a log watcher can find: the words of
+// a failed send, and the code followed by a space. That includes messages held
+// when no call reached Feishu, and sends for which core logs nothing.
+func TestAPIOutbox_HeldMessageIsLoggedAsFailedSend(t *testing.T) {
+	line := regexp.MustCompile(`(?m)^time=\S+ level=ERROR msg="platform send failed[^"]*" .*[ "]code=99991403 `)
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	ctx := context.Background()
+	card := core.NewCard().Markdown("card").Build()
+	for name, send := range map[string]func() error{
+		"reply":  func() error { return e.p.Reply(ctx, quotaChat, "one") },
+		"footer": func() error { return e.p.SendWithStatusFooter(ctx, quotaChat, "two", "model") },
+		"card":   func() error { return e.p.SendCard(ctx, quotaChat, card) },
+		"file": func() error {
+			return e.p.SendFile(ctx, quotaChat, core.FileAttachment{FileName: "a", Data: []byte("a")})
+		},
+	} {
+		log := captureLog(t)
+		if err := send(); err == nil {
+			t.Fatalf("%s reported as sent", name)
+		}
+		if n := len(line.FindAllString(log.String(), -1)); n != 1 {
+			t.Errorf("%s: %d lines, want 1:\n%s", name, n, log)
+		}
+		if strings.Contains(log.String(), "two") {
+			t.Errorf("%s: message text in the log", name)
+		}
+	}
+}
+
+// A caller that must know whether the message arrived gets a plain failure and
+// nothing is kept; once the quota is back the same call succeeds.
+func TestAPIOutbox_WithoutHold(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	ctx := core.WithoutHold(context.Background())
+	for range 2 { // refused by Feishu, then without a call
+		for name, err := range map[string]error{
+			"reply":  e.p.Reply(ctx, quotaChat, "is it back?"),
+			"footer": e.p.SendWithStatusFooter(ctx, quotaChat, "is it back?", "model"),
+			"image":  e.p.SendImage(ctx, quotaChat, core.ImageAttachment{Data: []byte("a")}),
+		} {
+			if !errors.Is(err, core.ErrSendQuotaExhausted) || errors.Is(err, core.ErrMessageHeld) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	}
+	if e.waiting() != 0 {
+		t.Errorf("%d messages held", e.waiting())
+	}
+	e.backInService()
+	if err := e.p.Reply(ctx, quotaChat, "is it back?"); err != nil {
+		t.Errorf("after the quota came back: %v", err)
 	}
 }

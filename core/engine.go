@@ -11933,6 +11933,8 @@ type SendOptions struct {
 	WorkDir string
 	AtUsers []string
 	AtAll   bool
+	// RequireDelivery: see WithoutHold.
+	RequireDelivery bool
 }
 
 func (e *Engine) SendToSessionWithAttachments(sessionKey, message string, images []ImageAttachment, files []FileAttachment, atUsers []string, atAll bool) error {
@@ -11940,13 +11942,17 @@ func (e *Engine) SendToSessionWithAttachments(sessionKey, message string, images
 }
 
 func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []ImageAttachment, files []FileAttachment, opts SendOptions) error {
+	ctx := e.ctx
+	if opts.RequireDelivery {
+		ctx = WithoutHold(ctx)
+	}
 	if strings.TrimSpace(opts.WorkDir) != "" {
 		workDir, useWorkDirSession, err := e.resolveSendWorkDir(opts.WorkDir)
 		if err != nil {
 			return err
 		}
 		if useWorkDirSession {
-			return e.SendToSessionInWorkDir(sessionKey, message, images, files, workDir, opts.AtUsers, opts.AtAll)
+			return e.sendToSessionInWorkDir(ctx, sessionKey, message, images, files, workDir, opts.AtUsers, opts.AtAll)
 		}
 	}
 
@@ -11988,16 +11994,16 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		// Use AtMentionSender when @users specified and platform supports it
 		if len(opts.AtUsers) > 0 || opts.AtAll {
 			if atSender, ok := p.(AtMentionSender); ok {
-				if err := parts.check(atSender.ReplyWithAt(e.ctx, replyCtx, message, opts.AtUsers, opts.AtAll)); err != nil {
+				if err := parts.check(atSender.ReplyWithAt(ctx, replyCtx, message, opts.AtUsers, opts.AtAll)); err != nil {
 					return err
 				}
 			} else {
-				if err := parts.check(p.Send(e.ctx, replyCtx, message)); err != nil {
+				if err := parts.check(p.Send(ctx, replyCtx, message)); err != nil {
 					return err
 				}
 			}
 		} else {
-			if err := parts.check(p.Send(e.ctx, replyCtx, message)); err != nil {
+			if err := parts.check(p.Send(ctx, replyCtx, message)); err != nil {
 				return err
 			}
 		}
@@ -12011,7 +12017,7 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		if err := e.waitOutgoing(p); err != nil {
 			return err
 		}
-		if err := parts.check(imageSender.SendImage(e.ctx, replyCtx, img)); err != nil {
+		if err := parts.check(imageSender.SendImage(ctx, replyCtx, img)); err != nil {
 			return err
 		}
 	}
@@ -12019,7 +12025,7 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 		if err := e.waitOutgoing(p); err != nil {
 			return err
 		}
-		if err := parts.check(fileSender.SendFile(e.ctx, replyCtx, file)); err != nil {
+		if err := parts.check(fileSender.SendFile(ctx, replyCtx, file)); err != nil {
 			return err
 		}
 	}
@@ -12034,6 +12040,10 @@ type sendTarget struct {
 }
 
 func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []ImageAttachment, files []FileAttachment, workDir string, atUsers []string, atAll bool) error {
+	return e.sendToSessionInWorkDir(e.ctx, sessionKey, message, images, files, workDir, atUsers, atAll)
+}
+
+func (e *Engine) sendToSessionInWorkDir(ctx context.Context, sessionKey, message string, images []ImageAttachment, files []FileAttachment, workDir string, atUsers []string, atAll bool) error {
 	if message == "" && len(images) == 0 && len(files) == 0 {
 		return fmt.Errorf("message or attachment is required")
 	}
@@ -12085,14 +12095,14 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		}
 		if len(atUsers) > 0 || atAll {
 			if atSender, ok := target.platform.(AtMentionSender); ok {
-				if err := parts.check(atSender.ReplyWithAt(e.ctx, target.replyCtx, message, atUsers, atAll)); err != nil {
+				if err := parts.check(atSender.ReplyWithAt(ctx, target.replyCtx, message, atUsers, atAll)); err != nil {
 					return err
 				}
-			} else if err := parts.check(target.platform.Send(e.ctx, target.replyCtx, message)); err != nil {
+			} else if err := parts.check(target.platform.Send(ctx, target.replyCtx, message)); err != nil {
 				return err
 			}
 		} else {
-			if err := parts.check(target.platform.Send(e.ctx, target.replyCtx, message)); err != nil {
+			if err := parts.check(target.platform.Send(ctx, target.replyCtx, message)); err != nil {
 				return err
 			}
 		}
@@ -12106,7 +12116,7 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
-		if err := parts.check(imageSender.SendImage(e.ctx, target.replyCtx, img)); err != nil {
+		if err := parts.check(imageSender.SendImage(ctx, target.replyCtx, img)); err != nil {
 			return err
 		}
 	}
@@ -12114,7 +12124,7 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
-		if err := parts.check(fileSender.SendFile(e.ctx, target.replyCtx, file)); err != nil {
+		if err := parts.check(fileSender.SendFile(ctx, target.replyCtx, file)); err != nil {
 			return err
 		}
 	}

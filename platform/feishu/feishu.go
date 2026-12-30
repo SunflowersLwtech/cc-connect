@@ -3036,9 +3036,9 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	msgType, msgBody := buildReplyContent(resolved)
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
-		return p.holdOnQuota(rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
+		return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
 	}
-	return p.holdOnQuota(rc, content, p.replyMessage(ctx, rc, msgType, msgBody))
+	return p.holdOnQuota(ctx, rc, content, p.replyMessage(ctx, rc, msgType, msgBody))
 }
 
 // Send sends a message. When the original message ID is available, the message
@@ -3056,7 +3056,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 
 	resolved := p.resolveMentionsInContent(ctx, rc.chatID, content)
 	msgType, msgBody := buildReplyContent(resolved)
-	return p.holdOnQuota(rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
+	return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, msgType, msgBody))
 }
 
 // SendWithStatusFooter implements core.StatusFooterSender: send a reply with
@@ -3082,13 +3082,13 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	processedFooter := sanitizeMarkdownURLs(preprocessFeishuMarkdown(footer))
 	cardJSON := buildCardJSONWithStatusFooter(processedBody, processedFooter)
 	if p.shouldUseThreadOrReplyAPI(rc) {
-		return p.holdOnQuota(rc, content, p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
+		return p.holdOnQuota(ctx, rc, content, p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
 	}
-	return p.holdOnQuota(rc, content, p.sendNewMessageToChat(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
+	return p.holdOnQuota(ctx, rc, content, p.sendNewMessageToChat(ctx, rc, larkim.MsgTypeInteractive, cardJSON))
 }
 
 func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttachment) error {
-	return p.noteUnsentAttachment(rctx, cmp.Or(img.FileName, "image"), len(img.Data), p.uploadImageMessage(ctx, rctx, img))
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(img.FileName, "image"), len(img.Data), p.uploadImageMessage(ctx, rctx, img))
 }
 
 func (p *Platform) uploadImageMessage(ctx context.Context, rctx any, img core.ImageAttachment) error {
@@ -3140,7 +3140,7 @@ func (p *Platform) uploadImageKey(ctx context.Context, data []byte) (string, err
 }
 
 func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachment) error {
-	return p.noteUnsentAttachment(rctx, cmp.Or(file.FileName, "attachment"), len(file.Data), p.uploadFileMessage(ctx, rctx, file))
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(file.FileName, "attachment"), len(file.Data), p.uploadFileMessage(ctx, rctx, file))
 }
 
 func (p *Platform) uploadFileMessage(ctx context.Context, rctx any, file core.FileAttachment) error {
@@ -5347,7 +5347,7 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 // Implements core.AudioSender interface.
 // Feishu audio messages require opus format; non-opus input is converted via ffmpeg.
 func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format string) error {
-	return p.noteUnsentAttachment(rctx, "audio."+format, len(audio), p.uploadAudioMessage(ctx, rctx, audio, format))
+	return p.noteUnsentAttachment(ctx, rctx, "audio."+format, len(audio), p.uploadAudioMessage(ctx, rctx, audio, format))
 }
 
 func (p *Platform) uploadAudioMessage(ctx context.Context, rctx any, audio []byte, format string) error {
@@ -5428,7 +5428,7 @@ func (p *Platform) uploadAudioMessage(ctx context.Context, rctx any, audio []byt
 // a download tile on some clients. The fallback path to SendFile in
 // engine.go preserves at least delivery when this happens.
 func (p *Platform) SendVideo(ctx context.Context, rctx any, video []byte, format string, fileName string) error {
-	return p.noteUnsentAttachment(rctx, cmp.Or(fileName, "video.mp4"), len(video), p.uploadVideoMessage(ctx, rctx, video, format, fileName))
+	return p.noteUnsentAttachment(ctx, rctx, cmp.Or(fileName, "video.mp4"), len(video), p.uploadVideoMessage(ctx, rctx, video, format, fileName))
 }
 
 func (p *Platform) uploadVideoMessage(ctx context.Context, rctx any, video []byte, format string, fileName string) error {
