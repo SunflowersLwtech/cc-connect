@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -356,6 +358,12 @@ func TestHandleSend_RequireDelivery(t *testing.T) {
 		}
 	}
 	RegisterAgent(agent.Name(), func(map[string]any) (Agent, error) { return &cujAgent{}, nil })
+	body, _ := json.Marshal(map[string]any{"session_key": "test:u", "message": "x", "work_dir": t.TempDir(), "require_delivery": true})
+	rec := httptest.NewRecorder()
+	s.handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewReader(body)))
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "held") || !strings.Contains(rec.Body.String(), ErrSendQuotaExhausted.Error()) {
+		t.Errorf("work dir request: %d %s", rec.Code, rec.Body)
+	}
 	err := e.sendToSessionInWorkDir(WithoutHold(e.ctx), "test:u", "x", nil, nil, t.TempDir(), nil, false)
 	if errors.Is(err, ErrMessageHeld) || !errors.Is(err, ErrSendQuotaExhausted) {
 		t.Errorf("work dir send: %v", err)

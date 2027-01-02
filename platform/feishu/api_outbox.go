@@ -27,7 +27,9 @@ import (
 // card syntax), it is sent in smaller and smaller parts to find the culprit.
 // A single message that is refused even as plain text is moved to "rejected"
 // in the file, and the chat and the alert command are told. It stays there
-// for rejectedKept, or until the file is full.
+// for rejectedKept, or until the file is full. The same happens to a message
+// that meets nothing but temporary errors for stuckAsideAfter, provided that
+// the chat takes other messages at that moment.
 //
 // The file is bounded by outbox_max_items and outbox_max_bytes. When it is
 // full the oldest messages are dropped, and the resend says how many.
@@ -56,6 +58,17 @@ const (
 	resendTimeout = 5 * time.Minute
 
 	rejectedKept = 30 * 24 * time.Hour
+
+	// A message that keeps meeting temporary errors holds up its chat. After
+	// stuckAlertAfter it is singled out and reported, after stuckAsideAfter it
+	// is set aside.
+	stuckAlertAfter = time.Hour
+	stuckAsideAfter = 6 * time.Hour
+
+	// A chat that refuses everything is reported after refusingAlertAfter, and
+	// not more than once per refusingAlertInterval.
+	refusingAlertAfter    = time.Hour
+	refusingAlertInterval = 24 * time.Hour
 )
 
 // resendPause keeps the parts of a refused message below the rate limit of a
@@ -90,6 +103,15 @@ type heldMessage struct {
 	Code int `json:"code,omitempty"`
 	// Reported is set once the alert command knows of a rejected message.
 	Reported bool `json:"reported,omitempty"`
+	// FailingSince is when a resend with this message first met a temporary
+	// error of Feishu's, with nothing but such errors since. In a rejected
+	// message it tells one that kept failing from one that was refused.
+	FailingSince time.Time `json:"failing_since,omitzero"`
+	// Stuck is set when the message was found to be the one that fails, or the
+	// first one in a chat that takes nothing; StuckTold once the alert command
+	// knows.
+	Stuck     bool `json:"stuck,omitempty"`
+	StuckTold bool `json:"stuck_told,omitempty"`
 
 	size int
 }
@@ -99,12 +121,27 @@ type droppedMessages struct {
 	Count  int        `json:"count"`
 }
 
+// refusingChat is a chat that refuses even the notice before a split, for
+// example because the bot was removed from it. Its messages stay queued.
+type refusingChat struct {
+	Target heldTarget `json:"target"`
+	Code   int        `json:"code"`
+	// Since and Last are the first and the latest refusal with nothing
+	// delivered in between; both are zero once the chat takes messages again.
+	Since time.Time `json:"since,omitzero"`
+	Last  time.Time `json:"last,omitzero"`
+	// AlertedAt outlives the refusals, to limit the alerts of a chat.
+	AlertedAt time.Time `json:"alerted_at,omitzero"`
+}
+
 // apiOutbox is the content of the outbox file, oldest message first.
 type apiOutbox struct {
 	Entries []*heldMessage              `json:"entries"`
 	Dropped map[string]*droppedMessages `json:"dropped,omitempty"` // by target key
 	// Rejected are messages Feishu refused to take.
 	Rejected []*heldMessage `json:"rejected,omitempty"`
+	// Refusing are the chats that take nothing at all, by target key.
+	Refusing map[string]*refusingChat `json:"refusing,omitempty"`
 
 	// FullAlerted is set after the "nearly full" alert, until there is room
 	// again. DropsUnreported counts dropped messages since DropAlertAt.
@@ -391,6 +428,7 @@ func (u *apiUsage) batchSent(key string, b *heldBatch) {
 	}
 	u.outbox.Entries = kept
 	u.dropsTold(key, b.dropped)
+	u.chatAccepts(key)
 	u.flushed(key)
 	u.mu.Unlock()
 	u.saveOutbox()
@@ -412,8 +450,105 @@ func (u *apiUsage) flushed(key string) {
 	delete(u.flushDelay, key)
 }
 
-// setAside moves a message Feishu refuses to take out of the queue.
-func (u *apiUsage) setAside(m *heldMessage, code int) {
+// change edits a message and keeps the size of the file right. u.mu must be
+// held.
+func (o *apiOutbox) change(m *heldMessage, edit func()) {
+	old := m.size
+	edit()
+	m.measure()
+	if slices.Contains(o.Entries, m) || slices.Contains(o.Rejected, m) {
+		o.bytes += m.size - old
+	}
+}
+
+// noteFailure records the outcome of sending entries: a temporary error starts
+// their clock, the end of the quota stops it, as nothing is tried then (the
+// start of an outage stops the clock of every held message, in callRefused).
+// Other errors (network, rate limit) say nothing and leave it alone.
+func (u *apiUsage) noteFailure(entries []*heldMessage, err error) {
+	code, temporary := temporaryCode(err)
+	usedUp := errors.Is(err, core.ErrSendQuotaExhausted)
+	if !temporary && !usedUp {
+		return
+	}
+	u.mu.Lock()
+	now := u.now()
+	for _, m := range entries {
+		u.outbox.change(m, func() {
+			if usedUp {
+				m.FailingSince = time.Time{}
+				return
+			}
+			m.Code = code
+			if m.FailingSince.IsZero() {
+				m.FailingSince = now
+			}
+		})
+	}
+	u.mu.Unlock()
+	u.saveOutbox()
+}
+
+// chatRefuses records that the chat of key took nothing. u.mu must be held.
+func (u *apiUsage) chatRefuses(key string, target heldTarget, code int) {
+	c := u.outbox.Refusing[key]
+	if c == nil {
+		if u.outbox.Refusing == nil {
+			u.outbox.Refusing = map[string]*refusingChat{}
+		}
+		c = &refusingChat{Target: target}
+		u.outbox.Refusing[key] = c
+	}
+	c.Code, c.Last = code, u.now()
+	if c.Since.IsZero() {
+		c.Since = c.Last
+	}
+}
+
+// chatAccepts records that the chat of key took a message. u.mu must be held.
+func (u *apiUsage) chatAccepts(key string) {
+	if c := u.outbox.Refusing[key]; c != nil {
+		c.Since, c.Last = time.Time{}, time.Time{}
+		if u.now().Sub(c.AlertedAt) >= refusingAlertInterval {
+			delete(u.outbox.Refusing, key)
+		}
+	}
+}
+
+// failingFor is how long m has met temporary errors only.
+func (u *apiUsage) failingFor(m *heldMessage) time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if m.FailingSince.IsZero() {
+		return 0
+	}
+	return u.now().Sub(m.FailingSince)
+}
+
+// markStuck has m reported to the alert command, once.
+func (u *apiUsage) markStuck(m *heldMessage) {
+	u.mu.Lock()
+	if m.Stuck {
+		u.mu.Unlock()
+		return
+	}
+	u.outbox.change(m, func() { m.Stuck = true })
+	u.mu.Unlock()
+	u.saveOutbox()
+}
+
+// dueForParts reports whether it is time to look for the message that fails:
+// once after stuckAlertAfter, and from stuckAsideAfter on.
+func (u *apiUsage) dueForParts(entries []*heldMessage) bool {
+	d := u.failingFor(entries[0])
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return d >= stuckAsideAfter || d >= stuckAlertAfter && !entries[0].Stuck
+}
+
+// setAside moves a message Feishu does not take out of the queue: refused for
+// what is in it, or stuck.
+func (u *apiUsage) setAside(m *heldMessage, code int, stuck bool) {
 	u.mu.Lock()
 	waiting := len(u.outbox.Entries)
 	u.outbox.Entries = slices.DeleteFunc(u.outbox.Entries, func(e *heldMessage) bool { return e.ID == m.ID })
@@ -423,11 +558,14 @@ func (u *apiUsage) setAside(m *heldMessage, code int) {
 	}
 	u.outbox.bytes -= m.size
 	m.Code = code
+	if !stuck {
+		m.FailingSince = time.Time{}
+	}
 	u.outbox.bytes += m.measure()
 	u.outbox.Rejected = append(u.outbox.Rejected, m)
 	name := u.cfg.name
 	u.mu.Unlock()
-	slog.Error(name+": Feishu refuses a held message; set aside in the outbox file", "id", m.ID, "code", code, "content_len", len(m.Text))
+	slog.Error(name+": Feishu does not take a held message; set aside in the outbox file", "id", m.ID, "code", code, "kept_failing", stuck, "content_len", len(m.Text))
 	u.saveOutbox()
 }
 
@@ -475,13 +613,49 @@ func rejectionCode(err error) (int, bool) {
 	if !errors.As(err, &r) || r.status >= 500 || r.status == http.StatusTooManyRequests || r.code >= 99990000 {
 		return 0, false
 	}
-	switch r.code {
-	case 230020, 11232, 11233, 11247, // rate limits
-		230049,           // still being sent
-		1500, 2200, 5000: // internal
+	if isRateLimitCode(r.code) || isTemporaryCode(r.code) {
 		return 0, false
 	}
 	return r.code, true
+}
+
+// isRateLimitCode reports the codes that ask to call less often. The message
+// APIs document only 230020; the generic ones (1000004 method, 1000005 app,
+// 90217 TooManyRequest) and 55001 ("call less often, try later") come from the
+// generic error code list and may come with HTTP 400. None of them says
+// anything about the chat or the message.
+func isRateLimitCode(code int) bool {
+	switch code {
+	case 230020, 11232, 11233, 11247,
+		1000004, 1000005, 90217, // generic rate limits
+		55001: // "server internal error, call less often"
+		return true
+	}
+	return false
+}
+
+func isTemporaryCode(code int) bool {
+	switch code {
+	case 230049, // still being sent
+		1500, 2200, 5000: // internal
+		return true
+	}
+	return false
+}
+
+// temporaryCode returns the code of an error that Feishu itself calls
+// temporary: its own failure, not a network error, a rate limit or anything
+// the gateway answers. The code of a server timeout is 504.
+func temporaryCode(err error) (int, bool) {
+	var timeout *larkcore.ServerTimeoutError
+	if errors.As(err, &timeout) {
+		return http.StatusGatewayTimeout, true
+	}
+	var r *apiRejection
+	if !errors.As(err, &r) || r.status == http.StatusTooManyRequests || r.code >= 99990000 || isRateLimitCode(r.code) {
+		return 0, false
+	}
+	return r.code, r.status >= 500 || isTemporaryCode(r.code)
 }
 
 // dueTargets lists the targets of app appID with something to send now. During
@@ -539,16 +713,30 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 				if code, rejected := rejectionCode(err); rejected && len(b.entries) > 0 {
 					slog.Warn(p.tag()+": held messages refused; sending them in parts", "messages", len(b.entries), "code", code)
 					err, apart = u.sendInParts(ctx, p, key, b), true
+				} else if err != nil && len(b.entries) > 0 {
+					u.noteFailure(b.entries, err)
+					if code, temporary := temporaryCode(err); temporary && u.dueForParts(b.entries) {
+						slog.Warn(p.tag()+": held messages keep failing; looking for the one", "messages", len(b.entries), "code", code)
+						err, apart = u.sendInParts(ctx, p, key, b), true
+					}
 				}
 				if err != nil && (errors.Is(err, core.ErrSendQuotaExhausted) || ctx.Err() != nil) {
 					return
 				}
 				if err != nil {
 					u.mu.Lock()
+					refusal, refused := rejectionCode(err)
+					if refused { // of the notice: a refusal of a message does not end up here
+						u.chatRefuses(key, b.target, refusal)
+					}
 					delay := min(max(2*u.flushDelay[key], flushRetryInitial), flushRetryMax)
 					u.flushDelay[key] = delay
+					delay = u.untilNextMark(key, delay)
 					u.flushRetry[key] = u.now().Add(delay)
 					u.mu.Unlock()
+					if refused {
+						u.saveOutbox()
+					}
 					slog.Error(p.tag()+": resending held messages failed; keeping them", "messages", len(b.entries), "retry_in", delay, "error", err)
 					break
 				}
@@ -565,10 +753,37 @@ func (u *apiUsage) flushOutbox(ctx context.Context) {
 	}
 }
 
-// sendInParts sends the messages of b, which was refused as a whole, in halves
-// down to single messages, and sets aside the ones refused alone. It starts
-// with a short notice: when that is refused too, the reason is the chat and
-// not what the messages say, and all of them stay queued. The error, if any,
+// untilNextMark shortens a retry delay so that the first waiting message is
+// tried when it reaches stuckAlertAfter and stuckAsideAfter, and a refusing
+// chat when it reaches refusingAlertAfter. u.mu must be held.
+func (u *apiUsage) untilNextMark(key string, delay time.Duration) time.Duration {
+	if c := u.outbox.Refusing[key]; c != nil && !c.Since.IsZero() {
+		if left := c.Since.Add(refusingAlertAfter).Sub(u.now()); left > 0 {
+			delay = min(delay, left)
+		}
+	}
+	for _, m := range u.outbox.Entries {
+		if m.Target.key() != key {
+			continue
+		}
+		if m.FailingSince.IsZero() {
+			break
+		}
+		for _, mark := range []time.Duration{stuckAlertAfter, stuckAsideAfter} {
+			if left := m.FailingSince.Add(mark).Sub(u.now()); left > 0 {
+				return min(delay, left)
+			}
+		}
+		break
+	}
+	return delay
+}
+
+// sendInParts sends the messages of b, which was refused as a whole or keeps
+// failing, in halves down to single messages, and sets aside the ones refused
+// alone or stuck for too long. It starts with a short notice: when that does
+// not go out either, the reason is the chat and not what the messages say, and
+// all of them stay queued. The error, if any,
 // is why it stopped; the messages not dealt with are still queued then.
 func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *heldBatch) error {
 	i18n := u.i18n()
@@ -580,12 +795,16 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 	// open whether the quota is back. The notice settles that.
 	u.allowProbe()
 	if err := p.sendHeld(ctx, &heldBatch{target: b.target, content: notice, about: "in parts", dropped: b.dropped, entries: b.entries}); err != nil {
+		if _, temporary := temporaryCode(err); temporary && u.failingFor(b.entries[0]) >= stuckAlertAfter {
+			u.markStuck(b.entries[0])
+		}
 		return err
 	}
 	// The notice is no progress: the retry delay stays, or a part that keeps
 	// failing would bring the notice again every flushRetryInitial.
 	u.mu.Lock()
 	u.dropsTold(key, b.dropped)
+	u.chatAccepts(key)
 	u.mu.Unlock()
 	u.saveOutbox()
 
@@ -619,12 +838,33 @@ func (u *apiUsage) sendInParts(ctx context.Context, p *Platform, key string, b *
 		}
 		code, refused := rejectionCode(err)
 		if !refused {
-			return err
+			u.noteFailure(entries, err)
+			code, temporary := temporaryCode(err)
+			failing := u.failingFor(entries[0])
+			if !temporary || failing < stuckAlertAfter {
+				return err
+			}
+			if len(entries) > 1 {
+				return halves(entries)
+			}
+			if failing < stuckAsideAfter {
+				u.markStuck(entries[0])
+				return err
+			}
+			// Feishu may have gone down since the notice. The message leaves
+			// the queue only if the chat takes the news of that.
+			pause()
+			news := i18n.Tf(core.MsgAPIUsageStuckAsideBody, 1)
+			if err := p.sendHeld(ctx, &heldBatch{target: part.target, content: news, about: "stuck", entries: entries}); err != nil {
+				return err
+			}
+			u.setAside(entries[0], code, true)
+			return nil
 		}
 		if len(entries) > 1 {
 			return halves(entries)
 		}
-		u.setAside(entries[0], code)
+		u.setAside(entries[0], code, false)
 		rejected++
 		return nil
 	}

@@ -495,7 +495,19 @@ func (u *apiUsage) callRefused(start time.Time) {
 		u.mu.Unlock()
 		return
 	}
-	if u.state.ExhaustedMonth == "" {
+	starts := u.state.ExhaustedMonth == ""
+	if starts {
+		// Nothing is tried until the quota is back, so no held message is
+		// failing meanwhile: stop the clock of every one, not only of those a
+		// resend met the end of the quota with. Set-aside messages keep theirs.
+		for _, m := range u.outbox.Entries {
+			u.outbox.change(m, func() { m.FailingSince = time.Time{} })
+		}
+		// Nor is a chat refusing meanwhile: its hour starts again with the
+		// first refusal after the outage. AlertedAt stays, to keep one a day.
+		for _, c := range u.outbox.Refusing {
+			c.Since, c.Last = time.Time{}, time.Time{}
+		}
 		u.state.ExhaustedAt = now
 		slog.Error(u.cfg.name+": monthly API quota used up; holding messages until it is back",
 			"code", apiQuotaExhaustedCode, "month", monthOf(now), "calls_counted", u.month(monthOf(now)).Total)
@@ -503,6 +515,11 @@ func (u *apiUsage) callRefused(start time.Time) {
 	u.state.ExhaustedMonth = monthOf(now)
 	u.state.NextProbe = now.Add(u.cfg.probeInterval)
 	u.mu.Unlock()
+	if starts {
+		// Before the state: should the process stop in between, the next
+		// process knows no outage, and its first refusal clears them again.
+		u.saveOutbox()
+	}
 	u.saveState()
 }
 
@@ -710,7 +727,7 @@ func (u *apiUsage) tick(ctx context.Context) {
 // sendAlerts announces a threshold passed this month (the highest one, once),
 // an outage (when it starts, and again when more messages are waiting), an
 // outbox that is nearly full or has dropped messages, and held messages that
-// Feishu refused to take. An
+// Feishu refused to take or that keep failing, and chats that take nothing. An
 // alert counts as sent only when the command succeeded; otherwise it is tried
 // again later. Alerts carry numbers, times and chat IDs, never message content.
 func (u *apiUsage) sendAlerts(ctx context.Context) {
@@ -776,15 +793,10 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			outbox: true,
 		})
 	}
-	var refused []*heldMessage
-	for _, m := range u.outbox.Rejected {
-		if !m.Reported {
-			refused = append(refused, m)
-		}
-	}
-	if len(refused) > 0 {
-		lines := []string{i18n().Tf(core.MsgAPIUsageRejectedBody, len(refused))}
-		for i, m := range refused {
+	// list names messages by chat, time and error code.
+	list := func(head core.MsgKey, messages []*heldMessage) string {
+		lines := []string{i18n().Tf(head, len(messages))}
+		for i, m := range messages {
 			if i == refusedListed {
 				lines = append(lines, "…")
 				break
@@ -792,14 +804,75 @@ func (u *apiUsage) sendAlerts(ctx context.Context) {
 			chat := cmp.Or(m.Target.ChatID, m.Target.SessionKey, m.Target.ReplyTo)
 			lines = append(lines, fmt.Sprintf("%s, %s, code %d", chat, m.At.In(apiQuotaZone).Format("01-02 15:04"), m.Code))
 		}
+		return strings.Join(lines, "\n")
+	}
+	var stuck, refused, aside []*heldMessage
+	for _, m := range u.outbox.Entries {
+		if m.Stuck && !m.StuckTold {
+			stuck = append(stuck, m)
+		}
+	}
+	for _, m := range u.outbox.Rejected {
+		switch {
+		case m.Reported:
+		case m.FailingSince.IsZero():
+			refused = append(refused, m)
+		default:
+			aside = append(aside, m)
+		}
+	}
+	for _, a := range []struct {
+		messages    []*heldMessage
+		title, head core.MsgKey
+		told        func(*heldMessage)
+	}{
+		{stuck, core.MsgAPIUsageStuckTitle, core.MsgAPIUsageStuckBody, func(m *heldMessage) { m.StuckTold = true }},
+		{refused, core.MsgAPIUsageRejectedTitle, core.MsgAPIUsageRejectedBody, func(m *heldMessage) { m.Reported = true }},
+		{aside, core.MsgAPIUsageStuckTitle, core.MsgAPIUsageStuckAsideBody, func(m *heldMessage) { m.Reported = true }},
+	} {
+		if len(a.messages) == 0 {
+			continue
+		}
 		due = append(due, alert{
-			title: i18n().Tf(core.MsgAPIUsageRejectedTitle, u.cfg.name),
+			title: i18n().Tf(a.title, u.cfg.name),
+			body:  list(a.head, a.messages),
+			sent: func() {
+				for _, m := range a.messages {
+					u.outbox.change(m, func() { a.told(m) })
+				}
+			},
+			outbox: true,
+		})
+	}
+	var refusing []*refusingChat
+	for _, c := range u.outbox.Refusing {
+		if !c.Since.IsZero() && c.Last.Sub(c.Since) >= refusingAlertAfter && c.Last.After(c.AlertedAt) && now.Sub(c.AlertedAt) >= refusingAlertInterval {
+			refusing = append(refusing, c)
+		}
+	}
+	if len(refusing) > 0 {
+		slices.SortFunc(refusing, func(a, b *refusingChat) int { return a.Since.Compare(b.Since) })
+		lines := []string{i18n().Tf(core.MsgAPIUsageRefusingBody, len(refusing))}
+		for i, c := range refusing {
+			if i == refusedListed {
+				lines = append(lines, "…")
+				break
+			}
+			n := 0
+			for _, m := range u.outbox.Entries {
+				if m.Target.key() == c.Target.key() {
+					n++
+				}
+			}
+			chat := cmp.Or(c.Target.ChatID, c.Target.SessionKey, c.Target.ReplyTo)
+			lines = append(lines, fmt.Sprintf("%s, %s, code %d, %s", chat, c.Since.In(apiQuotaZone).Format("01-02 15:04"), c.Code, i18n().Tf(core.MsgAPIUsageUsedUpBody, n)))
+		}
+		due = append(due, alert{
+			title: i18n().Tf(core.MsgAPIUsageRefusingTitle, u.cfg.name),
 			body:  strings.Join(lines, "\n"),
 			sent: func() {
-				for _, m := range refused {
-					u.outbox.bytes -= m.size
-					m.Reported = true
-					u.outbox.bytes += m.measure()
+				for _, c := range refusing {
+					c.AlertedAt = now
 				}
 			},
 			outbox: true,

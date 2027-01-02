@@ -235,6 +235,11 @@ const (
 	MsgAPIUsageDroppedBody       MsgKey = "api_usage_dropped_body"
 	MsgAPIUsageRejectedTitle     MsgKey = "api_usage_rejected_title"
 	MsgAPIUsageRejectedBody      MsgKey = "api_usage_rejected_body"
+	MsgAPIUsageStuckTitle        MsgKey = "api_usage_stuck_title"
+	MsgAPIUsageStuckBody         MsgKey = "api_usage_stuck_body"
+	MsgAPIUsageStuckAsideBody    MsgKey = "api_usage_stuck_aside_body"
+	MsgAPIUsageRefusingTitle     MsgKey = "api_usage_refusing_title"
+	MsgAPIUsageRefusingBody      MsgKey = "api_usage_refusing_body"
 	MsgPermissionPrompt          MsgKey = "permission_prompt"
 	MsgPermissionAllowed         MsgKey = "permission_allowed"
 	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
@@ -1036,6 +1041,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 有 %d 則訊息因內容被平台拒收，沒有送達，在待發檔案裡保留 30 天。",
 		LangJapanese:           "⚠️ %d 件のメッセージは内容を理由に拒否され、届いていません。保留ファイルに 30 日間残ります。",
 		LangSpanish:            "⚠️ %d mensajes no se entregaron: la plataforma rechazó su contenido. Se guardan 30 días en el archivo de pendientes.",
+	},
+	MsgAPIUsageStuckTitle: {
+		LangEnglish:            "%s: a held message keeps failing",
+		LangChinese:            "%s 有代存的消息一直发不出去",
+		LangTraditionalChinese: "%s 有代存的訊息一直發不出去",
+		LangJapanese:           "%s:保留メッセージの送信が失敗し続けています",
+		LangSpanish:            "%s: un mensaje retenido sigue fallando",
+	},
+	MsgAPIUsageStuckBody: {
+		LangEnglish:            "%d messages have failed for over an hour because of errors on the platform's side, and hold up the ones behind them. Still trying; after 6 hours they are set aside if the chat takes other messages.",
+		LangChinese:            "有 %d 条消息因平台内部错误连续失败满 1 小时，挡住了后面的。还在重试；满 6 小时、而会话能收别的消息时，会移出队列单独存放。",
+		LangTraditionalChinese: "有 %d 則訊息因平台內部錯誤連續失敗滿 1 小時，擋住了後面的。還在重試；滿 6 小時、而會話能收別的訊息時，會移出佇列單獨存放。",
+		LangJapanese:           "%d 件のメッセージがプラットフォーム側のエラーで 1 時間以上失敗し、後続を止めています。再試行を続け、6 時間後にチャットが他のメッセージを受け付ける場合は別に保管します。",
+		LangSpanish:            "%d mensajes llevan más de una hora fallando por errores de la plataforma y retienen a los siguientes. Se sigue intentando; tras 6 horas se apartan si el chat acepta otros mensajes.",
+	},
+	MsgAPIUsageStuckAsideBody: {
+		LangEnglish:            "⚠️ %d messages could not be delivered: they failed for 6 hours because of errors on the platform's side. They are kept in the outbox file for 30 days.",
+		LangChinese:            "⚠️ 有 %d 条消息因平台内部错误连续 6 小时发不出去，没有送达，已移出队列，在待发文件里保留 30 天。",
+		LangTraditionalChinese: "⚠️ 有 %d 則訊息因平台內部錯誤連續 6 小時發不出去，沒有送達，已移出佇列，在待發檔案裡保留 30 天。",
+		LangJapanese:           "⚠️ %d 件のメッセージはプラットフォーム側のエラーで 6 時間送信できず、届いていません。保留ファイルに 30 日間残ります。",
+		LangSpanish:            "⚠️ %d mensajes no se entregaron: fallaron durante 6 horas por errores de la plataforma. Se guardan 30 días en el archivo de pendientes.",
+	},
+	MsgAPIUsageRefusingTitle: {
+		LangEnglish:            "%s: a chat takes no messages",
+		LangChinese:            "%s 有会话什么消息都不收",
+		LangTraditionalChinese: "%s 有會話什麼訊息都不收",
+		LangJapanese:           "%s:メッセージを一切受け付けないチャットがあります",
+		LangSpanish:            "%s: un chat no acepta mensajes",
+	},
+	MsgAPIUsageRefusingBody: {
+		LangEnglish:            "%d chats have refused every message for over an hour; the bot may have been removed. The messages are kept and go out once the chat takes them.",
+		LangChinese:            "有 %d 个会话连续拒收满 1 小时，可能是机器人被移出了。消息都留着，恢复后自动补发。",
+		LangTraditionalChinese: "有 %d 個會話連續拒收滿 1 小時，可能是機器人被移出了。訊息都留著，恢復後自動補發。",
+		LangJapanese:           "%d 件のチャットが 1 時間以上すべてのメッセージを拒否しています。ボットが外された可能性があります。メッセージは保持され、復旧後に送信されます。",
+		LangSpanish:            "%d chats llevan más de una hora rechazando todos los mensajes; quizá se quitó el bot. Los mensajes se conservan y saldrán cuando el chat los acepte.",
 	},
 	MsgAPIUsageHeldAttachment: {
 		LangEnglish:            "📎 Attachment not sent, please send it again: %s",
