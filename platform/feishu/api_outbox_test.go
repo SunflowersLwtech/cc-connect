@@ -1084,3 +1084,27 @@ func TestAPIOutbox_GenericRateLimitIsNoRefusal(t *testing.T) {
 		}
 	}
 }
+
+// Nothing is tried while the quota is used up, so a chat is not refusing
+// meanwhile either: its hour starts again with the first refusal after the
+// outage.
+func TestAPIOutbox_OutageRestartsTheRefusingHour(t *testing.T) {
+	e := stuckEnv(t, 0, 0, "one")
+	e.srv.setRespond(func(apiCall) (int, string) { return 400, refusedByChat })
+	e.pass(10 * time.Minute)
+	e.srv.usedUp()
+	_ = e.reply("starts the outage")
+	e.restart()
+	e.pass(2 * 24 * time.Hour)
+	e.takeAlerts()
+	e.clock = time.Date(2026, 5, 1, 0, 1, 0, 0, apiQuotaZone)
+	e.srv.setRespond(func(apiCall) (int, string) { return 400, refusedByChat })
+	e.pass(50 * time.Minute)
+	if n, b := refusingAlerts(e.takeAlerts()); n != 0 {
+		t.Errorf("50 minutes of refusals after the outage: %q", b)
+	}
+	e.pass(20 * time.Minute)
+	if n, _ := refusingAlerts(e.takeAlerts()); n != 1 {
+		t.Errorf("no alert after a real hour: %d", n)
+	}
+}

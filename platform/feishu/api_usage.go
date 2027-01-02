@@ -503,6 +503,11 @@ func (u *apiUsage) callRefused(start time.Time) {
 		for _, m := range u.outbox.Entries {
 			u.outbox.change(m, func() { m.FailingSince = time.Time{} })
 		}
+		// Nor is a chat refusing meanwhile: its hour starts again with the
+		// first refusal after the outage. AlertedAt stays, to keep one a day.
+		for _, c := range u.outbox.Refusing {
+			c.Since, c.Last = time.Time{}, time.Time{}
+		}
 		u.state.ExhaustedAt = now
 		slog.Error(u.cfg.name+": monthly API quota used up; holding messages until it is back",
 			"code", apiQuotaExhaustedCode, "month", monthOf(now), "calls_counted", u.month(monthOf(now)).Total)
