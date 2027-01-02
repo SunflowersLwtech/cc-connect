@@ -1058,3 +1058,29 @@ func TestAPIOutbox_RateLimitIsNoRefusal(t *testing.T) {
 		t.Errorf("alerts %q, refusing %d", a, len(e.u.outbox.Refusing))
 	}
 }
+
+// refusingAlerts picks the "a chat takes no messages" alerts out of a.
+func refusingAlerts(a [][]string) (n int, bodies []string) {
+	for _, x := range a {
+		if strings.Contains(x[1], "takes no messages") {
+			n++
+			bodies = append(bodies, x[2])
+		}
+	}
+	return n, bodies
+}
+
+// The generic rate limits, and 55001 ("call less often"), say nothing about
+// the chat or the message, even at HTTP 400: no refusing-chat alert, nothing
+// set aside.
+func TestAPIOutbox_GenericRateLimitIsNoRefusal(t *testing.T) {
+	for _, code := range []int{1000004, 1000005, 55001, 90217} {
+		e := stuckEnv(t, 0, 0, "one")
+		body := fmt.Sprintf(`{"code":%d,"msg":"x"}`, code)
+		e.srv.setRespond(func(apiCall) (int, string) { return 400, body })
+		e.pass(3 * time.Hour)
+		if n, b := refusingAlerts(e.takeAlerts()); n != 0 || len(e.u.outbox.Rejected) != 0 {
+			t.Errorf("%d at 400: %d refusing alerts %q, set aside %d", code, n, b, len(e.u.outbox.Rejected))
+		}
+	}
+}

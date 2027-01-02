@@ -619,9 +619,16 @@ func rejectionCode(err error) (int, bool) {
 	return r.code, true
 }
 
+// isRateLimitCode reports the codes that ask to call less often. The message
+// APIs document only 230020; the generic ones (1000004 method, 1000005 app,
+// 90217 TooManyRequest) and 55001 ("call less often, try later") come from the
+// generic error code list and may come with HTTP 400. None of them says
+// anything about the chat or the message.
 func isRateLimitCode(code int) bool {
 	switch code {
-	case 230020, 11232, 11233, 11247:
+	case 230020, 11232, 11233, 11247,
+		1000004, 1000005, 90217, // generic rate limits
+		55001: // "server internal error, call less often"
 		return true
 	}
 	return false
