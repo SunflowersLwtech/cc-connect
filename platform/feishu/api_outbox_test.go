@@ -895,6 +895,61 @@ func TestAPIOutbox_OutageStopsTheStuckClock(t *testing.T) {
 	}
 }
 
+// The outage stops the clock of every held message, not only of those whose
+// resend met the end of the quota: during an outage only one chat is probed,
+// and a chat that was not keeps its clock. Once the quota is back, its first
+// internal error would set its message aside at once, as failing for 6 hours.
+func TestAPIOutbox_OutageStopsEveryStuckClock(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("A1")
+	other := replyContext{messageID: "om_b", chatID: "oc_b", sessionKey: "feishu:oc_b:ou_u"}
+	if err := e.p.Send(context.Background(), other, "B1"); !errors.Is(err, core.ErrMessageHeld) {
+		t.Fatalf("B1: %v", err)
+	}
+	// Both chats meet internal errors for 40 minutes; then an ordinary reply,
+	// not a resend, finds the quota used up.
+	e.newMonth()
+	e.srv.setRespond(func(apiCall) (int, string) { return 500, `{"code":1,"msg":"x"}` })
+	e.pass(40 * time.Minute)
+	e.srv.usedUp()
+	_ = e.reply("starts the outage")
+	e.restart() // what the outage did is in the files
+	e.pass(48 * time.Hour)
+	e.takeAlerts()
+	// A new month: notices go out, the held messages still fail.
+	e.clock = time.Date(2026, 5, 1, 0, 1, 0, 0, apiQuotaZone)
+	e.srv.setRespond(func(c apiCall) (int, string) {
+		if strings.Contains(c.Body, "follow in parts") || strings.Contains(c.Body, "could not be delivered") {
+			return 200, `{"code":0,"data":{"message_id":"om_x"}}`
+		}
+		return 500, `{"code":1,"msg":"x"}`
+	})
+	e.pass(3 * time.Minute)
+	if a := e.takeAlerts(); len(a) != 0 || !slices.Contains(queued(e), "B1") {
+		t.Errorf("3 minutes into the new month: queued %q, alerts %q", queued(e), a)
+	}
+}
+
+// A refused call that holds nothing (a reaction, say) saves the stopped clocks
+// as well: a restart during the outage does not bring them back.
+func TestAPIOutbox_OutageStartIsSaved(t *testing.T) {
+	e := newQuotaEnv(t, nil)
+	e.srv.usedUp()
+	e.mustHold("A1")
+	e.newMonth()
+	e.srv.setRespond(func(apiCall) (int, string) { return 500, `{"code":1,"msg":"x"}` })
+	e.pass(10 * time.Minute)
+	if e.waiting() != 1 || e.u.outbox.Entries[0].FailingSince.IsZero() {
+		t.Fatalf("A1 is not failing: waiting %d", e.waiting())
+	}
+	e.u.callRefused(e.clock)
+	e.restart()
+	if e.waiting() != 1 || !e.u.outbox.Entries[0].FailingSince.IsZero() {
+		t.Errorf("after a restart in the outage: waiting %d, failing since %v", e.waiting(), e.u.outbox.Entries[0].FailingSince)
+	}
+}
+
 func TestTemporaryCode_ServerTimeout(t *testing.T) {
 	err := fmt.Errorf("feishu: reply api call: %w", &larkcore.ServerTimeoutError{})
 	if code, ok := temporaryCode(err); !ok || code != 504 {

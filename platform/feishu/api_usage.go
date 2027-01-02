@@ -495,7 +495,14 @@ func (u *apiUsage) callRefused(start time.Time) {
 		u.mu.Unlock()
 		return
 	}
-	if u.state.ExhaustedMonth == "" {
+	starts := u.state.ExhaustedMonth == ""
+	if starts {
+		// Nothing is tried until the quota is back, so no held message is
+		// failing meanwhile: stop the clock of every one, not only of those a
+		// resend met the end of the quota with. Set-aside messages keep theirs.
+		for _, m := range u.outbox.Entries {
+			u.outbox.change(m, func() { m.FailingSince = time.Time{} })
+		}
 		u.state.ExhaustedAt = now
 		slog.Error(u.cfg.name+": monthly API quota used up; holding messages until it is back",
 			"code", apiQuotaExhaustedCode, "month", monthOf(now), "calls_counted", u.month(monthOf(now)).Total)
@@ -503,6 +510,11 @@ func (u *apiUsage) callRefused(start time.Time) {
 	u.state.ExhaustedMonth = monthOf(now)
 	u.state.NextProbe = now.Add(u.cfg.probeInterval)
 	u.mu.Unlock()
+	if starts {
+		// Before the state: should the process stop in between, the next
+		// process knows no outage, and its first refusal clears them again.
+		u.saveOutbox()
+	}
 	u.saveState()
 }
 

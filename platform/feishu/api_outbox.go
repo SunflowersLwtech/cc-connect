@@ -462,8 +462,9 @@ func (o *apiOutbox) change(m *heldMessage, edit func()) {
 }
 
 // noteFailure records the outcome of sending entries: a temporary error starts
-// their clock, the end of the quota stops it, as nothing is tried then. Other
-// errors (network, rate limit) say nothing and leave it alone.
+// their clock, the end of the quota stops it, as nothing is tried then (the
+// start of an outage stops the clock of every held message, in callRefused).
+// Other errors (network, rate limit) say nothing and leave it alone.
 func (u *apiUsage) noteFailure(entries []*heldMessage, err error) {
 	code, temporary := temporaryCode(err)
 	usedUp := errors.Is(err, core.ErrSendQuotaExhausted)
